@@ -50,6 +50,8 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         self._color_map: dict[str, str] = {}    # 同一信号始终同一种颜色（切换 Normalize 不会换色）
         self._last_readout = ""
         self._moving_cursor = False
+        self.dot_labels: dict[str, pg.TextItem] = {}   # 圆点旁边的“字段名 + 数值”标签
+        self._dot_data: list[dict] = []
         self.watch_names: list[str] = []      # 与 sig_table 行一一对应
         self._saved_missing: list[dict] = []  # 保存文件里、当前 MF4 没有的信号（保存时原样保留）
         self._chan_lower: list[str] = []
@@ -121,6 +123,11 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         self.chk_readout.setChecked(True)
         self.chk_readout.toggled.connect(lambda _: self._update_cursor_readout())
         pbar.addWidget(self.chk_readout)
+        self.chk_dotlabels = QtWidgets.QCheckBox("Dot labels")
+        self.chk_dotlabels.setToolTip("在游标处每个圆点旁边直接标出 字段名 + 数值（自动错开避免重叠）")
+        self.chk_dotlabels.setChecked(True)
+        self.chk_dotlabels.toggled.connect(lambda _: self._update_cursor_readout())
+        pbar.addWidget(self.chk_dotlabels)
         pbar.addStretch(1)
         pl.addLayout(pbar)
 
@@ -136,10 +143,11 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         self.cursor_line.sigPositionChanged.connect(self._on_cursor_dragged)
         self.wave_plot.addItem(self.cursor_line)
         self.cursor_dots = pg.ScatterPlotItem(size=10, pen=pg.mkPen("#000000", width=1.5))
-        self.cursor_dots.setZValue(20)
+        self.cursor_dots.setZValue(40)   # 圆点画在标签之上
         self.wave_plot.addItem(self.cursor_dots)
         pl.addWidget(self.wave_plot, stretch=1)
         right_split.addWidget(plot_box)
+        self.wave_plot.getPlotItem().getViewBox().sigRangeChanged.connect(lambda *_: self._layout_dot_labels())
 
         # 游标读数面板：悬浮在波形图右上角，不挡鼠标操作
         self.readout = QtWidgets.QLabel(self.wave_plot.viewport())
@@ -766,7 +774,13 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         if not self.readout.isVisible():
             return
         self.readout.adjustSize()
-        x = max(4, self.wave_plot.viewport().width() - self.readout.width() - 10)
+        # 面板放在游标的“另一侧”：游标在右半边就放左上角，反之放右上角，避免盖住圆点标签
+        (xa, xb), _ = self.wave_plot.getPlotItem().getViewBox().viewRange()
+        cursor_right = (self.cursor_line.value() - xa) > 0.5 * max(xb - xa, 1e-12)
+        if cursor_right:
+            x = 58   # 让开 Y 轴刻度
+        else:
+            x = max(4, self.wave_plot.viewport().width() - self.readout.width() - 10)
         self.readout.move(x, 34)
 
     # ---- 曲线管理 ----
@@ -775,6 +789,9 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         if c is not None:
             self.wave_plot.removeItem(c)
         self.curve_meta.pop(name, None)
+        lbl = self.dot_labels.pop(name, None)
+        if lbl is not None:
+            self.wave_plot.removeItem(lbl)
 
     def _drop_all_curves(self):
         for name in list(self.curves):
@@ -862,24 +879,36 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
     def _update_cursor_readout(self):
         if not self.data or not self.data.total_frames:
             return
-        if not self.curves or not self.chk_readout.isChecked():
+        want_panel = self.chk_readout.isChecked()
+        want_labels = self.chk_dotlabels.isChecked()
+        if not self.curves or not (want_panel or want_labels):
             self.readout.hide()
             self.cursor_dots.clear()
+            self._dot_data = []
             self._last_readout = ""
+            self._layout_dot_labels()
             return
         t = float(self.data.timestamps[self.current_frame])
-        xs, ys, brushes, rows = [], [], [], []
+        xs, ys, brushes, rows, dots = [], [], [], [], []
         for name in self.curves:
             meta = self.curve_meta[name]
             v = self.data.value_at(name, t)
             if v is None:
                 continue
+            y = self._plot_y(meta, v)
+            vs = self.data.format_value(name, v)    # 显示的是真实值，不是归一化后的值
             xs.append(t)
-            ys.append(self._plot_y(meta, v))
+            ys.append(y)
             brushes.append(meta["brush"])
-            rows.append((meta["color"], name, self.data.format_value(name, v)))   # 显示的是真实值，不是归一化后的值
+            rows.append((meta["color"], name, vs))
+            dots.append({"name": name, "x": t, "y": y, "color": meta["color"], "val": vs})
         self.cursor_dots.setData(x=xs, y=ys, brush=brushes)
+        self._dot_data = dots
+        self._layout_dot_labels()
 
+        if not want_panel:
+            self.readout.hide()
+            return
         max_rows = max(3, (self.wave_plot.height() - 80) // 19)
         shown = rows[:max_rows]
         body = "".join(
@@ -900,6 +929,58 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
             self.readout.show()
             self.readout.raise_()
         self._place_readout()
+
+    MAX_DOT_LABELS = 12
+    DOT_LABEL_SPACING_PX = 17
+
+    def _get_dot_label(self, name: str, color: str) -> pg.TextItem:
+        item = self.dot_labels.get(name)
+        if item is None:
+            item = pg.TextItem(anchor=(0.0, 0.5), border=pg.mkPen(color, width=1),
+                               fill=pg.mkBrush(14, 17, 23, 215))
+            item.setZValue(30)
+            self.wave_plot.addItem(item, ignoreBounds=True)   # 标签不参与自动缩放范围
+            item._html = ""
+            item._flip = None
+            self.dot_labels[name] = item
+        return item
+
+    def _layout_dot_labels(self):
+        """每个圆点旁边放一个“字段名 数值”标签；按屏幕像素把上下挨得太近的标签错开，靠右时翻到圆点左侧。"""
+        active = set()
+        if self.chk_dotlabels.isChecked() and self._dot_data:
+            vb = self.wave_plot.getPlotItem().getViewBox()
+            (xa, xb), (ya, yb) = vb.viewRange()
+            H = max(1.0, float(vb.height()))
+            span = max(yb - ya, 1e-12)
+            items = [[(yb - d["y"]) / span * H, d] for d in self._dot_data[:self.MAX_DOT_LABELS]]
+            items.sort(key=lambda it: it[0])
+            last = -1e9
+            for it in items:
+                if it[0] < last + self.DOT_LABEL_SPACING_PX:
+                    it[0] = last + self.DOT_LABEL_SPACING_PX
+                last = it[0]
+            for ypix, d in items:
+                item = self._get_dot_label(d["name"], d["color"])
+                flip = d["x"] > xa + 0.6 * (xb - xa)
+                name_html = _html.escape(d["name"])
+                val_html = _html.escape(d["val"])
+                core = (f'<span style="color:{d["color"]};">{name_html}</span>'
+                        f'&nbsp;<b style="color:#ffffff;">{val_html}</b>')
+                html = (f'<div style="font-family:Consolas,\'Courier New\',monospace; font-size:11px;">'
+                        + (f'{core}&nbsp;&nbsp;' if flip else f'&nbsp;&nbsp;{core}') + '</div>')
+                if item._html != html:
+                    item._html = html
+                    item.setHtml(html)
+                if item._flip != flip:
+                    item._flip = flip
+                    item.setAnchor((1.0, 0.5) if flip else (0.0, 0.5))
+                item.setPos(d["x"], yb - ypix / H * span)
+                item.setVisible(True)
+                active.add(d["name"])
+        for name, item in self.dot_labels.items():
+            if name not in active:
+                item.setVisible(False)
 
     # ================= 每帧刷新 =================
     def _build_obstacle_rows_and_labels(self, objs, scalars):
