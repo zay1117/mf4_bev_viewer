@@ -2,6 +2,7 @@
 import sys
 import json
 import time
+import html as _html
 import numpy as np
 from pathlib import Path
 from qt_compat import QtWidgets, QtCore, QtGui, pg, Signal
@@ -14,7 +15,8 @@ pg.setConfigOptions(antialias=False)  # 曲线抗锯齿很吃 CPU，波形图不
 WATCH_FILE = Path(getattr(cfg, "WATCH_FILE", Path.home() / ".mf4_viewer_watch.json"))
 CHAN_LIST_LIMIT = 5000   # 通道列表最多显示条数（继续输入关键字缩小范围即可）
 ADD_ALL_LIMIT = 200      # “Add all shown” 一次最多添加的数量
-PALETTE = ["#00e5ff", "#ffaa00", "#ff4d4d", "#66ff66", "#cc66ff", "#ffff66", "#ff66b2", "#66d9ff"]
+PALETTE = ["#00e5ff", "#ffaa00", "#ff4d4d", "#66ff66", "#cc66ff", "#ffff66", "#ff66b2", "#66d9ff",
+           "#ff8c42", "#7dffb3", "#b3b3ff", "#ffd1dc"]
 Checked = QtCore.Qt.CheckState.Checked
 Unchecked = QtCore.Qt.CheckState.Unchecked
 
@@ -43,8 +45,11 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         self._play_t0 = 0.0
         self._play_f0 = 0
         self._obs_shown = 0
-        self._color_i = 0
         self.curves: dict[str, pg.PlotDataItem] = {}
+        self.curve_meta: dict[str, dict] = {}   # 颜色 / 归一化参数 / 数据范围
+        self._color_map: dict[str, str] = {}    # 同一信号始终同一种颜色（切换 Normalize 不会换色）
+        self._last_readout = ""
+        self._moving_cursor = False
         self.watch_names: list[str] = []      # 与 sig_table 行一一对应
         self._saved_missing: list[dict] = []  # 保存文件里、当前 MF4 没有的信号（保存时原样保留）
         self._chan_lower: list[str] = []
@@ -101,16 +106,51 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         self._build_lane_tab()
         self.tabs.addTab(self._build_signal_tab(), "Signals")
 
-        # 波形图
+        # 波形图（带工具栏 + 游标读数）
+        plot_box = QtWidgets.QWidget()
+        pl = QtWidgets.QVBoxLayout(plot_box)
+        pl.setContentsMargins(0, 0, 0, 0)
+        pl.setSpacing(2)
+        pbar = QtWidgets.QHBoxLayout()
+        btn_fit = QtWidgets.QPushButton("Fit view")
+        btn_fit.setToolTip("自动缩放到能完整看到所有已画出的曲线")
+        btn_fit.clicked.connect(self._fit_view)
+        pbar.addWidget(btn_fit)
+        self.chk_readout = QtWidgets.QCheckBox("Cursor values")
+        self.chk_readout.setToolTip("在黄色游标处显示所有曲线的数值，并在曲线上标出圆点")
+        self.chk_readout.setChecked(True)
+        self.chk_readout.toggled.connect(lambda _: self._update_cursor_readout())
+        pbar.addWidget(self.chk_readout)
+        pbar.addStretch(1)
+        pl.addLayout(pbar)
+
         self.wave_plot = pg.PlotWidget(title="Time-Series Overview (Drag Yellow Line to Seek)")
         self.wave_plot.showGrid(x=True, y=True, alpha=0.3)
-        self.wave_plot.addLegend()
         self.wave_plot.setDownsampling(auto=True, mode="peak")  # 长数据自动抽稀
         self.wave_plot.setClipToView(True)                      # 只画可见区间
-        self.cursor_line = pg.InfiniteLine(pos=0.0, angle=90, movable=True, pen=pg.mkPen("#ffff00", width=2))
+        self.cursor_line = pg.InfiniteLine(
+            pos=0.0, angle=90, movable=True, pen=pg.mkPen("#ffff00", width=2),
+            label="t={value:0.3f}s",
+            labelOpts={"position": 0.06, "color": "#ffff00", "fill": (14, 17, 23, 210), "movable": False},
+        )
         self.cursor_line.sigPositionChanged.connect(self._on_cursor_dragged)
         self.wave_plot.addItem(self.cursor_line)
-        right_split.addWidget(self.wave_plot)
+        self.cursor_dots = pg.ScatterPlotItem(size=10, pen=pg.mkPen("#000000", width=1.5))
+        self.cursor_dots.setZValue(20)
+        self.wave_plot.addItem(self.cursor_dots)
+        pl.addWidget(self.wave_plot, stretch=1)
+        right_split.addWidget(plot_box)
+
+        # 游标读数面板：悬浮在波形图右上角，不挡鼠标操作
+        self.readout = QtWidgets.QLabel(self.wave_plot.viewport())
+        self.readout.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.readout.setTextFormat(QtCore.Qt.TextFormat.RichText)
+        self.readout.setStyleSheet(
+            "background-color: rgba(14,17,23,225); border: 1px solid #ffff00; border-radius: 5px;"
+            "padding: 5px 8px; color: #e8e8e8;"
+        )
+        self.readout.hide()
+        self.wave_plot.viewport().installEventFilter(self)
 
         right_split.setSizes([520, 320])
         main_split.setSizes([640, 900])
@@ -375,7 +415,7 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
             self._user_seek(target)
 
     def _on_cursor_dragged(self):
-        if not self.data or self.data.total_frames == 0:
+        if self._moving_cursor or not self.data or self.data.total_frames == 0:
             return
         idx = int(np.searchsorted(self.data.timestamps, self.cursor_line.value()))
         self._request_seek_frame(idx)
@@ -433,12 +473,10 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
             old.close()
 
         # 重置曲线与观察列表
-        for c in self.curves.values():
-            self.wave_plot.removeItem(c)
-        self.curves.clear()
+        self._drop_all_curves()
+        self._color_map.clear()
         self.watch_names.clear()
         self.sig_table.setRowCount(0)
-        self._color_i = 0
 
         # 通道浏览器
         self._chan_lower = [c.lower() for c in data.all_channels]
@@ -466,6 +504,7 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         self._ignore_slider_change = False
 
         self._update_buttons()
+        self._fit_view()
         first_idx = 0
         if frames_with_obj > 0 and not data.active_mask[0]:
             first_idx = int(np.argmax(data.active_mask))
@@ -621,9 +660,9 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         for r in reversed(rows):
             name = self.watch_names.pop(r)
             self.sig_table.removeRow(r)
-            c = self.curves.pop(name, None)
-            if c is not None:
-                self.wave_plot.removeItem(c)
+            self._drop_curve(name)
+        self._fit_view()
+        self._update_cursor_readout()
         self._flash(f"已删除 {len(rows)} 个")
         self._update_tab_title()
         self._update_buttons()
@@ -638,12 +677,12 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         )
         if ans != QtWidgets.QMessageBox.StandardButton.Yes:
             return
-        for c in self.curves.values():
-            self.wave_plot.removeItem(c)
-        self.curves.clear()
+        self._drop_all_curves()
         self.watch_names.clear()
         self._saved_missing = []
         self.sig_table.setRowCount(0)
+        self._fit_view()
+        self._update_cursor_readout()
         self._flash("Watch list 已清空")
         self._update_tab_title()
         self._update_buttons()
@@ -718,11 +757,39 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         self._update_buttons()
         self._save_watch()
 
-    def _rebuild_curves(self, *_):
-        for c in self.curves.values():
+    def eventFilter(self, obj, ev):
+        if obj is self.wave_plot.viewport() and ev.type() == QtCore.QEvent.Type.Resize:
+            self._place_readout()
+        return super().eventFilter(obj, ev)
+
+    def _place_readout(self):
+        if not self.readout.isVisible():
+            return
+        self.readout.adjustSize()
+        x = max(4, self.wave_plot.viewport().width() - self.readout.width() - 10)
+        self.readout.move(x, 34)
+
+    # ---- 曲线管理 ----
+    def _drop_curve(self, name: str):
+        c = self.curves.pop(name, None)
+        if c is not None:
             self.wave_plot.removeItem(c)
-        self.curves.clear()
+        self.curve_meta.pop(name, None)
+
+    def _drop_all_curves(self):
+        for name in list(self.curves):
+            self._drop_curve(name)
+
+    def _rebuild_curves(self, *_):
+        self._drop_all_curves()
         self._sync_curves()
+
+    def _pick_color(self, name: str) -> str:
+        if name not in self._color_map:
+            used = {m["color"] for m in self.curve_meta.values()}
+            free = [c for c in PALETTE if c not in used]
+            self._color_map[name] = free[0] if free else PALETTE[len(self._color_map) % len(PALETTE)]
+        return self._color_map[name]
 
     def _sync_curves(self):
         if not self.data:
@@ -731,9 +798,12 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
             self.watch_names[r] for r in range(self.sig_table.rowCount())
             if self.sig_table.item(r, 0).checkState() == Checked
         ]
+        changed = False
         for name in list(self.curves):
             if name not in checked:
-                self.wave_plot.removeItem(self.curves.pop(name))
+                self._drop_curve(name)
+                changed = True
+        norm = self.chk_norm.isChecked()
         for name in checked:
             if name in self.curves:
                 continue
@@ -741,12 +811,95 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
             if series is None:
                 continue
             ts, vals = series
-            if self.chk_norm.isChecked():
+            lo = hi = None
+            plot_vals = vals
+            if norm:
                 lo, hi = float(np.nanmin(vals)), float(np.nanmax(vals))
-                vals = (vals - lo) / (hi - lo) if hi > lo else vals * 0.0
-            color = PALETTE[self._color_i % len(PALETTE)]
-            self._color_i += 1
-            self.curves[name] = self.wave_plot.plot(ts, vals, pen=pg.mkPen(color, width=1.5), name=name)
+                plot_vals = (vals - lo) / (hi - lo) if hi > lo else np.full_like(vals, 0.5)  # 常量信号画在中间
+            color = self._pick_color(name)
+            self.curves[name] = self.wave_plot.plot(ts, plot_vals, pen=pg.mkPen(color, width=1.8), name=name)
+            self.curve_meta[name] = {
+                "color": color, "brush": pg.mkBrush(color), "lo": lo, "hi": hi,
+                "tmin": float(ts[0]), "tmax": float(ts[-1]),
+                "ymin": float(np.nanmin(plot_vals)), "ymax": float(np.nanmax(plot_vals)),
+            }
+            changed = True
+        if changed:
+            self._fit_view()   # 曲线集合变化（含切换 Normalize）后自动缩放到最佳视图
+        self._update_cursor_readout()
+
+    def _fit_view(self):
+        """显式按数据范围设置视图。不用 autoRange：开了 clipToView 后 autoRange 只看当前可见部分，
+        缩放过之后就再也“展不开”了，这正是 Normalize 后看不全曲线的原因。"""
+        if not self.data:
+            return
+        vb = self.wave_plot.getPlotItem().getViewBox()
+        metas = [self.curve_meta[n] for n in self.curves if n in self.curve_meta]
+        if not metas:
+            if self.data.total_frames:
+                vb.setXRange(float(self.data.timestamps[0]), float(self.data.timestamps[-1]), padding=0.02)
+            return
+        x0 = min(m["tmin"] for m in metas)
+        x1 = max(m["tmax"] for m in metas)
+        ys0 = [m["ymin"] for m in metas if np.isfinite(m["ymin"])]
+        ys1 = [m["ymax"] for m in metas if np.isfinite(m["ymax"])]
+        if x1 > x0:
+            vb.setXRange(x0, x1, padding=0.02)
+        if ys0 and ys1:
+            y0, y1 = min(ys0), max(ys1)
+            if y1 - y0 < 1e-12:
+                d = max(abs(y0) * 0.1, 1.0)
+                y0, y1 = y0 - d, y1 + d
+            vb.setYRange(y0, y1, padding=0.08)
+
+    # ---- 游标读数 ----
+    @staticmethod
+    def _plot_y(meta: dict, v: float) -> float:
+        if meta["lo"] is None:
+            return v
+        return (v - meta["lo"]) / (meta["hi"] - meta["lo"]) if meta["hi"] > meta["lo"] else 0.5
+
+    def _update_cursor_readout(self):
+        if not self.data or not self.data.total_frames:
+            return
+        if not self.curves or not self.chk_readout.isChecked():
+            self.readout.hide()
+            self.cursor_dots.clear()
+            self._last_readout = ""
+            return
+        t = float(self.data.timestamps[self.current_frame])
+        xs, ys, brushes, rows = [], [], [], []
+        for name in self.curves:
+            meta = self.curve_meta[name]
+            v = self.data.value_at(name, t)
+            if v is None:
+                continue
+            xs.append(t)
+            ys.append(self._plot_y(meta, v))
+            brushes.append(meta["brush"])
+            rows.append((meta["color"], name, self.data.format_value(name, v)))   # 显示的是真实值，不是归一化后的值
+        self.cursor_dots.setData(x=xs, y=ys, brush=brushes)
+
+        max_rows = max(3, (self.wave_plot.height() - 80) // 19)
+        shown = rows[:max_rows]
+        body = "".join(
+            f'<tr><td><span style="color:{c};">&#9632;</span>&nbsp;{_html.escape(n)}</td>'
+            f'<td align="right">&nbsp;&nbsp;<b style="color:#ffffff;">{_html.escape(v)}</b></td></tr>'
+            for c, n, v in shown
+        )
+        more = f'<div style="color:#999999;">… +{len(rows) - len(shown)} more (enlarge the plot)</div>' if len(rows) > len(shown) else ""
+        html = (
+            '<div style="font-family:Consolas,\'Courier New\',monospace; font-size:12px;">'
+            f'<div style="color:#ffff00;"><b>t = {t:.3f} s</b></div>'
+            f'<table cellspacing="0" cellpadding="1">{body}</table>{more}</div>'
+        )
+        if html != self._last_readout:
+            self._last_readout = html
+            self.readout.setText(html)
+        if not self.readout.isVisible():
+            self.readout.show()
+            self.readout.raise_()
+        self._place_readout()
 
     # ================= 每帧刷新 =================
     def _build_obstacle_rows_and_labels(self, objs, scalars):
@@ -825,11 +978,12 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
             self._ignore_slider_change = False
 
         if abs(self.cursor_line.value() - t) > 1e-9:
-            self.cursor_line.blockSignals(True)
+            self._moving_cursor = True      # 不能 blockSignals，否则游标上的 t= 标签不会跟着更新
             self.cursor_line.setPos(t)
-            self.cursor_line.blockSignals(False)
+            self._moving_cursor = False
 
         self.lbl_time.setText(f"t = {t:.3f}s | Frame {idx} / {self.data.total_frames - 1}")
+        self._update_cursor_readout()
 
         active_rows, slot_labels = self._build_obstacle_rows_and_labels(objs, scalars)
         tab_idx = self.tabs.currentIndex()
