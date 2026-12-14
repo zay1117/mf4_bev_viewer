@@ -135,6 +135,9 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         self.wave_plot.showGrid(x=True, y=True, alpha=0.3)
         self.wave_plot.setDownsampling(auto=True, mode="peak")  # 长数据自动抽稀
         self.wave_plot.setClipToView(True)                      # 只画可见区间
+        # 游标线 / 圆点 / 标签每帧都在移动，默认的“只重绘变化区域”模式会残留旧像素（拖影、重复的黄线和半截标签）。
+        # 波形图已做抽稀，整块重绘很便宜，所以改成整块重绘，保证不留残影。
+        self.wave_plot.setViewportUpdateMode(QtWidgets.QGraphicsView.ViewportUpdateMode.FullViewportUpdate)
         self.cursor_line = pg.InfiniteLine(
             pos=0.0, angle=90, movable=True, pen=pg.mkPen("#ffff00", width=2),
             label="t={value:0.3f}s",
