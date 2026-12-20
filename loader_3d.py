@@ -1,19 +1,21 @@
 # loader_3d.py
+import re
 import numpy as np
 from pathlib import Path
 from asammdf import MDF
 from qt_compat import QtCore, Signal
 import config_3d as cfg
 
-# 3D 场景渲染必须的辅助标量（P0/P2/P3 识别），自动加载，不需要放进 EXTRA_SIGNALS
-DEFAULT_SCENE_SCALARS = [
-    "A2L_P0_ID",
-    "A2L_APL_ACC_IDP2",
-    "A2L_APL_ACC_IDP3",
-    "A2L_APL_ACC_targetExistP0",
-    "A2L_APL_ACC_DistTargRel",
-]
+DEFAULT_SCENE_SCALARS = []      # 不再使用任何 A2L_* 辅助标量
 SCENE_SCALARS = getattr(cfg, "SCENE_SCALARS", DEFAULT_SCENE_SCALARS)
+
+_NORM_RE = re.compile(r"[^0-9a-z]")
+_TAIL = 16   # 后缀模糊匹配时用末尾 16 个字符做桶
+
+
+def _norm(s: str) -> str:
+    """去掉所有非字母数字并转小写：Obj[0] / Obj_0_ / Obj0 归一成同一个串"""
+    return _NORM_RE.sub("", s.lower())
 
 
 def hold_resample(ts: np.ndarray, vals: np.ndarray, grid: np.ndarray) -> np.ndarray:
@@ -24,37 +26,114 @@ def hold_resample(ts: np.ndarray, vals: np.ndarray, grid: np.ndarray) -> np.ndar
     return vals[idx]
 
 
+def _clean(a: np.ndarray) -> np.ndarray:
+    return np.nan_to_num(a, nan=0.0, posinf=0.0, neginf=0.0)
+
+
 class MF4SceneData:
     """
     - 打开文件时只读通道目录（all_channels），任意通道都能浏览、搜索
-    - 场景数据（32x15 障碍物、车道线、轨迹）一次性重采样到统一帧网格
+    - 场景数据（32x15 A2L 障碍物、FusionObj 障碍物、车道/路沿/轨迹多项式）一次性重采样到统一帧网格
     - 其它任意通道：按需懒加载（ensure_signals），按原始时间戳存储，不重采样
     """
 
-    def __init__(self, mf4_path: Path, dt: float = cfg.BASE_DT):
+    def _tick(self, msg: str):
+        import time as _t
+        line = f"[load +{_t.time() - self._t0:5.1f}s] {msg}"
+        print(line, flush=True)
+        if self._progress is not None:
+            try:
+                self._progress(line)
+            except Exception:
+                pass
+
+    def __init__(self, mf4_path: Path, dt: float = cfg.BASE_DT, progress=None):
+        import time as _t
+        self._t0 = _t.time()
+        self._progress = progress
         self.mf4_path = Path(mf4_path)
         self.dt = dt
+        self._tick("opening MF4 ...")
         self.mdf = MDF(self.mf4_path)
+        self._tick("opened")
         self._avail: set[str] = set(self.mdf.channels_db.keys())
         self.all_channels: list[str] = sorted(self._avail, key=str.lower)
+        self._index_names()
 
         self._raw: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         self._kind: dict[str, str] = {}   # 'int' / 'f32' / 'f64'：决定显示时保留多少位
         self._bad: set[str] = set()
 
         self.timestamps = np.array([], dtype=np.float64)
-        self.obj_arrays: dict[str, np.ndarray] = {}
+        self.obj_arrays: dict[str, np.ndarray] = {}      # A2L_Object_*  (n_frames, 32)
+        self.fobj_arrays: dict[str, np.ndarray] = {}     # FusionObj     (n_frames, 32)，含布尔矩阵 "act"
+        self.poly_arrays: dict[str, dict[str, np.ndarray]] = {}   # layer -> label -> (n_frames, 6) [range,c0..c3,colour]，c* 已乘左右符号
+        self.lane_signs: dict[str, int] = {}
         self.lane_names: list[str] = []
-        self.path_names: list[str] = []
+        self.lane_name_map: dict[tuple, str] = {}        # (车道标签, 字段) -> FusionLane 真实通道名
         self.core_names: list[str] = []
         self.core_matrix = np.zeros((0, 0), dtype=np.float64)
         self.active_mask = np.zeros(0, dtype=bool)
+        self.report: list[str] = []
+        self.obj_lat_sign = 1
 
         try:
             self._build_scene()
         except Exception:
             self.close()
             raise
+
+    # ---------------- 通道名解析（容错） ----------------
+    def _index_names(self):
+        self._norm_map: dict[str, str] = {}
+        self._tail_map: dict[str, list[tuple[str, str]]] = {}
+        for n in self._avail:
+            k = _norm(n)
+            self._norm_map.setdefault(k, n)
+            if len(k) >= _TAIL:
+                self._tail_map.setdefault(k[-_TAIL:], []).append((k, n))
+
+    @staticmethod
+    def _variants(c: str) -> list[str]:
+        out = []
+        for p in cfg.SOC_PREFIXES:
+            out.append(p + c)
+        for p in cfg.SOC_PREFIXES:
+            if p and c.startswith(p):
+                out.append(c[len(p):])
+        return list(dict.fromkeys(out))
+
+    def resolve(self, cands) -> str | None:
+        """候选名（str 或 list）-> MF4 里真实存在的通道名；找不到返回 None。"""
+        if cands is None:
+            return None
+        if isinstance(cands, str):
+            cands = [cands]
+        for c in cands:                                   # 1. 精确
+            for v in self._variants(c):
+                if v in self._avail:
+                    return v
+        for c in cands:                                   # 2. 归一化精确
+            for v in self._variants(c):
+                r = self._norm_map.get(_norm(v))
+                if r:
+                    return r
+        if getattr(cfg, "FUZZY_NAME_MATCH", False):       # 3. 后缀模糊（MF4 里的名字前面多了别的前缀）
+            for c in cands:
+                core = c
+                for p in cfg.SOC_PREFIXES:
+                    if p and c.startswith(p):
+                        core = c[len(p):]
+                k = _norm(core)
+                if len(k) < _TAIL:
+                    continue
+                best = None
+                for kn, n in self._tail_map.get(k[-_TAIL:], ()):
+                    if kn.endswith(k) and (best is None or len(kn) < len(best[0])):
+                        best = (kn, n)
+                if best:
+                    return best[1]
+        return None
 
     # ---------------- 通道读取 ----------------
     @staticmethod
@@ -133,7 +212,34 @@ class MF4SceneData:
         i = int(np.searchsorted(ts, t, side="right")) - 1
         return float(vals[max(i, 0)])
 
+    def _resample(self, name):
+        item = self._raw.get(name) if name else None
+        if item is None:
+            return None
+        return hold_resample(item[0], item[1], self.timestamps)
+
     # ---------------- 场景数据 ----------------
+    def _resolve_fusion_objects(self) -> dict[str, list]:
+        names = {
+            field: [self.resolve(cfg.FUSION_OBJ_TEMPLATE.format(i=i, field=suffix))
+                    for i in range(cfg.MAX_OBJECTS)]
+            for field, suffix in cfg.FUSION_OBJ_FIELDS.items()
+        }
+        ok_pos = sum(1 for a, b in zip(names["lat"], names["lgt"]) if a and b)
+        return names if ok_pos > 0 else {}
+
+    def _resolve_polys(self) -> dict[str, dict[str, dict]]:
+        out: dict[str, dict[str, dict]] = {}
+        for layer, spec in cfg.POLY_LAYERS.items():
+            items = {}
+            for label, it in spec["items"].items():
+                nm = {k: self.resolve(it.get(k)) for k in ("range", "c0", "c1", "c2", "c3", "exist", "colour")}
+                if nm["c0"] and (nm["range"] or "default_range" in it):
+                    items[label] = nm
+            if items:
+                out[layer] = items
+        return out
+
     def _build_scene(self):
         avail = self._avail
         obj_tpl = {
@@ -142,20 +248,37 @@ class MF4SceneData:
         }
         obj_channels = [c for cols in obj_tpl.values() for c in cols if c in avail]
 
-        self.lane_names = [
-            f"{prefix}.{attr}"
-            for prefix in cfg.LANE_GROUPS.values()
-            for attr in cfg.LANE_ATTRS
-            if f"{prefix}.{attr}" in avail
-        ]
-        self.path_names = [
-            sig for grp in cfg.PATH_GROUPS.values() for sig in grp.values() if sig in avail
-        ]
-        scene_extra = [c for c in SCENE_SCALARS if c in avail]
-        self.core_names = list(dict.fromkeys(self.lane_names + self.path_names + scene_extra))
+        # Lane Lines 页：FusionLane 的各字段（按 gfx 的通道名解析，前缀 foton_socfunc_ 有没有都行）
+        self.lane_names = []
+        self.lane_name_map = {}
+        for label, prefix in cfg.LANE_GROUPS.items():
+            for attr in cfg.LANE_ATTRS:
+                real = self.resolve(f"{prefix}.{attr}")
+                if real:
+                    self.lane_names.append(real)
+                    self.lane_name_map[(label, attr)] = real
 
-        self.ensure_signals(obj_channels + self.core_names)
-        loaded = [self._raw[n] for n in obj_channels + self.core_names if n in self._raw]
+        try:
+            fobj_names = self._resolve_fusion_objects()
+        except Exception as e:      # 新增的 gfx 解析出任何问题都不影响打开文件
+            fobj_names = {}
+            self.report.append(f"FusionObj resolve FAILED: {e!r}")
+        try:
+            poly_names = self._resolve_polys()
+        except Exception as e:
+            poly_names = {}
+            self.report.append(f"lane/traj resolve FAILED: {e!r}")
+        fusion_channels = [n for lst in fobj_names.values() for n in lst if n]
+        poly_channels = [n for items in poly_names.values() for nm in items.values() for n in nm.values() if n]
+
+        scene_extra = [c for c in SCENE_SCALARS if c in avail]
+        self.core_names = list(dict.fromkeys(self.lane_names + scene_extra))
+
+        wanted = obj_channels + fusion_channels + poly_channels + self.core_names
+        self._tick(f"reading {len(set(wanted))} channels ...")
+        self.ensure_signals(wanted)
+        self._tick("channels read")
+        loaded = [self._raw[n] for n in dict.fromkeys(wanted) if n in self._raw]
 
         if not loaded:  # 非标准文件：随便找一个数值通道来确定时间轴，仍可当通用信号查看器用
             for n in self.all_channels[:50]:
@@ -172,32 +295,206 @@ class MF4SceneData:
         self.timestamps = grid if len(grid) else np.array([t_min], dtype=np.float64)
         n_frames = len(self.timestamps)
 
+        # --- A2L_Object（障碍物明细表 / 3D 回退数据源） ---
         for field, cols in obj_tpl.items():
             scale = cfg.OBJ_SCALES.get(field, 1.0)
             mat = np.zeros((n_frames, cfg.MAX_OBJECTS), dtype=np.float64)
             for i, col in enumerate(cols):
-                item = self._raw.get(col)
-                if item is not None:
-                    mat[:, i] = hold_resample(item[0], item[1], self.timestamps) * scale
-            self.obj_arrays[field] = mat
+                r = self._resample(col)
+                if r is not None:
+                    mat[:, i] = r * scale
+            self.obj_arrays[field] = _clean(mat)
 
+        # --- FusionObj（gfx 的 3D Rectangle） ---
+        try:
+            if fobj_names:
+                arrays = {}
+                for field in cfg.FUSION_OBJ_FIELDS:
+                    scale = cfg.FUSION_OBJ_SCALES.get(field, 1.0)
+                    mat = np.zeros((n_frames, cfg.MAX_OBJECTS), dtype=np.float64)
+                    for i, nm in enumerate(fobj_names[field]):
+                        r = self._resample(nm)
+                        if r is not None:
+                            mat[:, i] = r * scale
+                    arrays[field] = _clean(mat)
+                lat, lgt = arrays["lat"], arrays["lgt"]
+                arrays["act"] = (
+                    ((np.abs(lat) >= cfg.OBJ_MIN_POS) | (np.abs(lgt) >= cfg.OBJ_MIN_POS))
+                    & (np.abs(lgt) <= cfg.OBJ_MAX_LGT) & (np.abs(lat) <= cfg.OBJ_MAX_LAT)
+                )
+                if getattr(cfg, "OBJ_REQUIRE_ID", False):
+                    arrays["act"] &= np.abs(arrays["id"]) > 0.5
+                self.fobj_arrays = arrays
+        except Exception as e:
+            self.fobj_arrays = {}
+            self.report.append(f"FusionObj build FAILED: {e!r}")
+
+        # --- 车道 / 路沿 / 轨迹多项式 ---
+        try:
+            self._build_polys(poly_names, n_frames)
+        except Exception as e:
+            self.poly_arrays = {}
+            self.lane_signs = {}
+            self.report.append(f"lane/traj build FAILED: {e!r}")
+
+        try:
+            self._apply_obj_sign()
+        except Exception as e:
+            self.report.append(f"object sign check FAILED: {e!r}")
+
+        # --- 标量矩阵（车道表 + 场景辅助量） ---
         cols = []
         kept = []
         for n in self.core_names:
-            item = self._raw.get(n)
-            if item is not None:
-                cols.append(hold_resample(item[0], item[1], self.timestamps))
+            r = self._resample(n)
+            if r is not None:
+                cols.append(r)
                 kept.append(n)
         self.core_names = kept
         self.core_matrix = np.column_stack(cols) if cols else np.zeros((n_frames, 0))
 
+        # --- 有目标的帧 ---
+        mask = np.zeros(n_frames, dtype=bool)
         if "dx" in self.obj_arrays:
-            self.active_mask = np.any(
-                (np.abs(self.obj_arrays["dx"]) > 0.1) | (np.abs(self.obj_arrays["dy"]) > 0.1), axis=1
-            )
-        else:
-            self.active_mask = np.zeros(n_frames, dtype=bool)
+            mask |= np.any((np.abs(self.obj_arrays["dx"]) > 0.1) | (np.abs(self.obj_arrays["dy"]) > 0.1), axis=1)
+        if self.fobj_arrays:
+            mask |= np.any(self.fobj_arrays["act"], axis=1)
+        self.active_mask = mask
 
+        self._tick("resampled, building report")
+        self._make_report(fobj_names, poly_names)
+        self._tick("done")
+
+    # ---------------- 多项式 ----------------
+    def _build_polys(self, poly_names, n_frames):
+        for layer, items in poly_names.items():
+            layer_out = {}
+            for label, nm in items.items():
+                spec = cfg.POLY_LAYERS[layer]["items"][label]
+                arr = np.zeros((n_frames, 6), dtype=np.float64)
+                rng = self._resample(nm["range"])
+                if rng is None:
+                    rng = np.full(n_frames, float(spec.get("default_range", 0.0)))
+                exist = self._resample(nm["exist"])
+                if exist is not None:
+                    rng = np.where(exist > 0.5, rng, 0.0)
+                arr[:, 0] = rng
+                for k in range(4):
+                    c = self._resample(nm[f"c{k}"])
+                    if c is not None:
+                        arr[:, 1 + k] = c
+                colour = self._resample(nm["colour"])
+                if colour is not None:
+                    arr[:, 5] = colour
+                layer_out[label] = _clean(arr)
+            self.poly_arrays[layer] = layer_out
+        self._apply_lane_signs()
+
+    @staticmethod
+    def _detect_sign(items, pair):
+        """左线 C0 − 右线 C0 的中位数 > 0 说明系数“左为正”(= GL 的 y 方向)，否则“右为正”。"""
+        if cfg.LANE_Y_SIGN in (1, -1):
+            return int(cfg.LANE_Y_SIGN), "forced by config"
+        if pair and pair[0] in items and pair[1] in items:
+            L, R = items[pair[0]], items[pair[1]]
+            ok = (L[:, 0] > 1.0) & (R[:, 0] > 1.0)
+            d = (L[:, 1] - R[:, 1])[ok]
+            d = d[np.abs(d) > 0.2]
+            if d.size >= 5:
+                med = float(np.median(d))
+                return (1 if med > 0 else -1), f"auto: median(left C0 - right C0) = {med:+.2f} m over {d.size} frames"
+        return None, "no usable left/right pair"
+
+    def _apply_lane_signs(self):
+        detected = {layer: self._detect_sign(items, cfg.POLY_LAYERS[layer].get("lr_pair"))
+                    for layer, items in self.poly_arrays.items()}
+        global_sign = next((s for s, _ in detected.values() if s is not None), None)
+        for layer, items in self.poly_arrays.items():
+            s, how = detected[layer]
+            if s is None:
+                if global_sign is not None:
+                    s, how = global_sign, f"{how}; use sign of other lane layer"
+                else:
+                    s, how = int(cfg.LANE_Y_SIGN_DEFAULT), f"{how}; fallback LANE_Y_SIGN_DEFAULT"
+            self.lane_signs[layer] = s
+            for arr in items.values():
+                arr[:, 1:5] *= s
+            self.report.append(f"  lane sign [{layer}]: y_gl = {s:+d} * poly  ({how})")
+
+    def _apply_obj_sign(self):
+        """障碍物 PosnLat 的左右符号。校验方法：取本车道内的障碍物(|lat|<2m)，看它的横向位置和"该纵向距离处的车道中心线"
+        是同向还是反向变化（弯道/自车偏离车道中心时二者必然同向）。中心线已经是 GL 坐标(左为正)。
+        证据不充分(样本少或相关性弱)时保持默认 +1，不乱翻。"""
+        f = self.fobj_arrays
+        if not f:
+            return
+        forced = getattr(cfg, "OBJ_LAT_SIGN", 1)
+        if forced in (1, -1):
+            s, how = int(forced), "forced by config"
+        else:
+            s, how = 1, "default (no usable evidence)"
+            items = self.poly_arrays.get("fusion_lane", {})
+            if "ClsLe" in items and "ClsRi" in items:
+                L, R = items["ClsLe"], items["ClsRi"]
+                x = np.clip(f["lgt"], 0.0, None)
+
+                def poly(A):
+                    return A[:, 1:2] + A[:, 2:3] * x + A[:, 3:4] * x ** 2 + A[:, 4:5] * x ** 3
+
+                left, right = poly(L), poly(R)
+                width = left - right
+                center = (left + right) / 2.0
+                reach = np.minimum(L[:, 0], R[:, 0])[:, None]
+                ok = (f["act"] & (x > 3.0) & (x < reach) & (np.abs(f["lat"]) < 2.0)
+                      & (width > 2.5) & (width < 5.5) & (np.abs(center) < 4.0))
+                n = int(ok.sum())
+                if n >= 300:
+                    prod = (f["lat"] * center)[ok]
+                    ratio = float(prod.sum() / max(np.abs(prod).sum(), 1e-9))
+                    if abs(ratio) > 0.4:
+                        s = 1 if ratio > 0 else -1
+                        how = f"auto: corr(lat, lane center) ratio={ratio:+.2f} over {n} samples"
+                    else:
+                        how = f"auto: evidence weak (ratio={ratio:+.2f}, n={n}) -> keep +1"
+                else:
+                    how = f"auto: too few in-lane samples (n={n}) -> keep +1"
+        self.obj_lat_sign = s
+        if s == -1:
+            f["lat"] = -f["lat"]
+        self.report.append(f"  object lat sign: y_gl = {s:+d} * PosnLat  ({how})")
+
+    # ---------------- 诊断 ----------------
+    def _make_report(self, fobj_names, poly_names):
+        rep = []
+        if fobj_names:
+            parts = []
+            for field, lst in fobj_names.items():
+                parts.append(f"{field} {sum(1 for n in lst if n)}/{cfg.MAX_OBJECTS}")
+            rep.append("FusionObj: " + ", ".join(parts))
+            sample = next((n for n in fobj_names["lat"] if n), None)
+            if sample:
+                rep.append(f"  e.g. channel name in file: {sample}")
+        else:
+            rep.append("FusionObj: NOT FOUND in this MF4 -> no obstacles drawn "
+                       f"(expected e.g. {cfg.FUSION_OBJ_TEMPLATE.format(i=0, field=cfg.FUSION_OBJ_FIELDS['lat'])})")
+        for layer, spec in cfg.POLY_LAYERS.items():
+            got = list(poly_names.get(layer, {}))
+            miss = [k for k in spec["items"] if k not in got]
+            line = f"{layer}: {len(got)}/{len(spec['items'])} lines"
+            if miss:
+                line += f"  (missing: {', '.join(miss)})"
+            rep.append(line)
+        self.report = rep + self.report
+        for ln in self.report:
+            print("[MF4SceneData]", ln)
+
+    @property
+    def summary(self) -> str:
+        fo = "FusionObj ✓" if self.fobj_arrays else "FusionObj ✗"
+        lanes = " ".join(f"{k}:{len(v)}" for k, v in self.poly_arrays.items()) or "no lane polys"
+        return f"{fo} | {lanes}"
+
+    # ---------------- 帧访问 ----------------
     @property
     def total_frames(self) -> int:
         return len(self.timestamps)
@@ -206,8 +503,14 @@ class MF4SceneData:
         idx = int(np.clip(idx, 0, max(0, self.total_frames - 1)))
         t = float(self.timestamps[idx])
         objs = {k: v[idx] for k, v in self.obj_arrays.items()}
+        objs.update({"f_" + k: v[idx] for k, v in self.fobj_arrays.items()})
         scalars = dict(zip(self.core_names, self.core_matrix[idx].tolist()))
         return t, objs, scalars
+
+    def get_polys(self, idx: int) -> dict:
+        idx = int(np.clip(idx, 0, max(0, self.total_frames - 1)))
+        return {layer: {label: arr[idx] for label, arr in items.items()}
+                for layer, items in self.poly_arrays.items()}
 
     def close(self):
         try:
@@ -219,6 +522,7 @@ class MF4SceneData:
 class MF4LoaderWorker(QtCore.QThread):
     loaded = Signal(object)
     failed = Signal(str)
+    progress = Signal(str)
 
     def __init__(self, path: Path, dt: float = cfg.BASE_DT):
         super().__init__()
@@ -227,6 +531,6 @@ class MF4LoaderWorker(QtCore.QThread):
 
     def run(self):
         try:
-            self.loaded.emit(MF4SceneData(self.path, self.dt))
+            self.loaded.emit(MF4SceneData(self.path, self.dt, progress=self.progress.emit))
         except Exception as e:
             self.failed.emit(str(e))

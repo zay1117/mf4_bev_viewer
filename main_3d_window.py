@@ -1,4 +1,5 @@
 # main_3d_window.py
+import os
 import sys
 import json
 import time
@@ -52,14 +53,15 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         self._moving_cursor = False
         self.dot_labels: dict[str, pg.TextItem] = {}   # 圆点旁边的“字段名 + 数值”标签
         self._dot_data: list[dict] = []
+        self._sep_lines: list = []            # 分行模式下的行分隔线
         self.watch_names: list[str] = []      # 与 sig_table 行一一对应
         self._saved_missing: list[dict] = []  # 保存文件里、当前 MF4 没有的信号（保存时原样保留）
         self._chan_lower: list[str] = []
         self._chan_matches: list[str] = []
 
         self.obs_cols = [
-            "Slot", "Role", "ID", "DX(m)", "DY(m)", "VX(m/s)", "VY(m/s)",
-            "AX", "AY", "Width", "Hei", "Heading", "Type", "Sts", "Lane", "FusnSrc", "SideNear"
+            "Slot", "Kind", "ID", "PosnLgt(m)", "PosnLat(m)", "Width", "Length", "Hei",
+            "VLgt", "VLat", "ALgt", "ALat", "AgDir", "Type", "Sts", "FusnSrc", "SideNear"
         ]
         self.selected_label_cols: list[int] = [2]
 
@@ -87,17 +89,30 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         self.chk_labels.setChecked(True)
         top.addWidget(self.chk_labels)
 
+        top.addWidget(QtWidgets.QLabel("布局:"))
+        for text, ratio, tip in (("3D 大", (72, 28), "左侧 3D 窗口占大部分"),
+                                 ("均分", (50, 50), "左右各一半"),
+                                 ("数据大", (28, 72), "右侧数据区占大部分"),
+                                 ("仅 3D", (100, 0), "隐藏右侧数据区（拖分隔条可再拉出来）")):
+            b = QtWidgets.QPushButton(text)
+            b.setToolTip(tip)
+            b.setFixedWidth(58)
+            b.clicked.connect(lambda _=False, r=ratio: self._apply_split_preset(r))
+            top.addWidget(b)
+
         self.lbl_status = QtWidgets.QLabel("Click 'Open MF4...' or drag & drop an .mf4 file here.")
         top.addWidget(self.lbl_status, stretch=1)
 
-        main_split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
+        main_split = self.main_split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
         root.addWidget(main_split, stretch=1)
 
         self.scene_3d = Scene3DWidget(self)
         main_split.addWidget(self.scene_3d)
         self.chk_labels.toggled.connect(self._on_labels_toggled)
+        # 切换障碍物数据源 / 图层 / 速度箭头后，立即重画当前帧
+        self.scene_3d.viewOptionsChanged.connect(lambda: self.seek_frame(self.current_frame))
 
-        right_split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        right_split = self.right_split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
         main_split.addWidget(right_split)
 
         self.tabs = QtWidgets.QTabWidget()
@@ -114,25 +129,33 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         pl.setContentsMargins(0, 0, 0, 0)
         pl.setSpacing(2)
         pbar = QtWidgets.QHBoxLayout()
+        pbar.addWidget(QtWidgets.QLabel("曲线布局:"))
+        self.cmb_layout = QtWidgets.QComboBox()
+        self.cmb_layout.addItems(["分行 Stacked", "叠加 Overlay"])
+        self.cmb_layout.setToolTip("分行：每个信号独占一行（各自归一化），左侧显示信号名和游标处数值，线再多也不乱；\n"
+                                   "叠加：所有曲线画在同一坐标系")
+        self.cmb_layout.currentIndexChanged.connect(self._on_layout_changed)
+        self.cmb_layout.currentIndexChanged.connect(lambda *_: self._save_layout() if hasattr(self, "right_split") else None)
+        pbar.addWidget(self.cmb_layout)
         btn_fit = QtWidgets.QPushButton("Fit view")
         btn_fit.setToolTip("自动缩放到能完整看到所有已画出的曲线")
         btn_fit.clicked.connect(self._fit_view)
         pbar.addWidget(btn_fit)
-        self.chk_readout = QtWidgets.QCheckBox("Cursor values")
+        self.chk_readout = QtWidgets.QCheckBox("Cursor values (叠加)")
         self.chk_readout.setToolTip("在黄色游标处显示所有曲线的数值，并在曲线上标出圆点")
         self.chk_readout.setChecked(True)
         self.chk_readout.toggled.connect(lambda _: self._update_cursor_readout())
         pbar.addWidget(self.chk_readout)
-        self.chk_dotlabels = QtWidgets.QCheckBox("Dot labels")
+        self.chk_dotlabels = QtWidgets.QCheckBox("Dot labels (叠加)")
         self.chk_dotlabels.setToolTip("在游标处每个圆点旁边直接标出 字段名 + 数值（自动错开避免重叠）")
-        self.chk_dotlabels.setChecked(True)
+        self.chk_dotlabels.setChecked(False)   # 默认关：叠加模式下标签容易互相遮挡
         self.chk_dotlabels.toggled.connect(lambda _: self._update_cursor_readout())
         pbar.addWidget(self.chk_dotlabels)
         pbar.addStretch(1)
         pl.addLayout(pbar)
 
         self.wave_plot = pg.PlotWidget(title="Time-Series Overview (Drag Yellow Line to Seek)")
-        self.wave_plot.showGrid(x=True, y=True, alpha=0.3)
+        self.wave_plot.showGrid(x=True, y=False, alpha=0.3)
         self.wave_plot.setDownsampling(auto=True, mode="peak")  # 长数据自动抽稀
         self.wave_plot.setClipToView(True)                      # 只画可见区间
         # 游标线 / 圆点 / 标签每帧都在移动，默认的“只重绘变化区域”模式会残留旧像素（拖影、重复的黄线和半截标签）。
@@ -163,8 +186,28 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         self.readout.hide()
         self.wave_plot.viewport().installEventFilter(self)
 
-        right_split.setSizes([520, 320])
+        # ---- 可拖动的分隔条：加粗、悬停高亮、可一路拖到底隐藏；尺寸自动记忆
+        grip_css = ("QSplitter::handle{background:#3b4656;border-radius:2px;}"
+                    "QSplitter::handle:hover{background:#00bcd4;}"
+                    "QSplitter::handle:pressed{background:#ffd600;}")
+        for sp in (main_split, right_split):
+            sp.setHandleWidth(8)
+            sp.setStyleSheet(grip_css)
+            sp.setChildrenCollapsible(True)
+        self.scene_3d.setMinimumSize(120, 120)
+        right_split.setMinimumWidth(120)
+        self.tabs.setMinimumHeight(60)
+        plot_box.setMinimumHeight(60)
+        main_split.setStretchFactor(0, 3)
+        main_split.setStretchFactor(1, 4)
+        right_split.setStretchFactor(0, 3)
+        right_split.setStretchFactor(1, 2)
+        right_split.setSizes([360, 480])
         main_split.setSizes([640, 900])
+        self._restore_layout()
+        self._on_layout_changed()    # 默认“分行”模式
+        main_split.splitterMoved.connect(lambda *_: self._save_layout())
+        right_split.splitterMoved.connect(lambda *_: self._save_layout())
 
         # 底部控制栏
         ctrl = QtWidgets.QHBoxLayout()
@@ -231,15 +274,16 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
                 self.obs_table.setItem(r, c, item)
         obs_layout.addWidget(self.obs_table)
         self._update_obs_headers()
-        self.tabs.addTab(obs_panel, "Active Obstacles (15-Dim A2L)")
+        self.tabs.addTab(obs_panel, "Obstacles (FusionObj)")
 
     def _build_lane_tab(self):
         lane_headers = ["Attribute"] + list(cfg.LANE_GROUPS.keys())
-        self.lane_table = QtWidgets.QTableWidget(len(cfg.LANE_ATTRS), len(lane_headers))
+        self.lane_rows = list(cfg.LANE_ATTRS)
+        self.lane_table = QtWidgets.QTableWidget(len(self.lane_rows), len(lane_headers))
         self.lane_table.setHorizontalHeaderLabels(lane_headers)
         self.lane_table.verticalHeader().setVisible(False)
         self.lane_table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch)
-        for r, attr in enumerate(cfg.LANE_ATTRS):
+        for r, attr in enumerate(self.lane_rows):
             attr_item = QtWidgets.QTableWidgetItem(attr)
             attr_item.setFlags(QtCore.Qt.ItemFlag.ItemIsEnabled)
             self.lane_table.setItem(r, 0, attr_item)
@@ -247,7 +291,7 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
                 val_item = QtWidgets.QTableWidgetItem("0.0")
                 val_item.setFlags(QtCore.Qt.ItemFlag.ItemIsEnabled)
                 self.lane_table.setItem(r, c, val_item)
-        self.tabs.addTab(self.lane_table, "Lane Lines (4-Lane Matrix)")
+        self.tabs.addTab(self.lane_table, "Lane Lines (FusionLane)")
 
     def _build_signal_tab(self) -> QtWidgets.QWidget:
         """上：全部通道（搜索 -> Add 到下面）；下：Watch list（看数值 / 画波形 / 删除）"""
@@ -453,7 +497,7 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
     # ================= 文件加载 =================
     def _choose_file(self):
         fname, _ = QtWidgets.QFileDialog.getOpenFileName(
-            self, "Select MF4 File", str(cfg.DEFAULT_MF4_PATH.parent), "MF4 Files (*.mf4 *.MF4)"
+            self, "Select MF4 File", str((_read_last_file() or cfg.DEFAULT_MF4_PATH).parent), "MF4 Files (*.mf4 *.MF4)"
         )
         if fname:
             self.load_mf4(Path(fname))
@@ -467,7 +511,9 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         self.btn_open.setEnabled(False)
         self.slider.setEnabled(False)
         self.lbl_status.setText(f"Loading {path.name}...")
+        _write_last_file(path)
         self.worker = MF4LoaderWorker(path, dt=cfg.BASE_DT)
+        self.worker.progress.connect(self.lbl_status.setText)
         self.worker.loaded.connect(self._on_loaded)
         self.worker.failed.connect(self._on_failed)
         self.worker.start()
@@ -482,6 +528,12 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         self.data = data
         if old is not None:
             old.close()
+
+        try:
+            self.scene_3d.configure_for_data(data)   # 按文件里实际有的信号设置障碍物数据源 / 图层默认值
+        except Exception:
+            import traceback
+            traceback.print_exc()
 
         # 重置曲线与观察列表
         self._drop_all_curves()
@@ -499,14 +551,21 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         avail = set(data.all_channels)
         self._saved_missing = [e for e in saved if e["name"] not in avail]
         present = [e for e in saved if e["name"] in avail]
+        if not WATCH_FILE.exists():    # 第一次使用：默认观察列表里前 4 个信号直接画曲线
+            for k, e in enumerate(present):
+                e["plot"] = k < 4
+        if not present:    # 没有保存过观察列表（或里面的信号这个文件都没有）：用 config.EXTRA_SIGNALS，前 4 个直接画曲线
+            present = [{"name": n, "plot": k < 4}
+                       for k, n in enumerate(x for x in cfg.EXTRA_SIGNALS if x in avail)]
         self._add_watch([e["name"] for e in present],
                         {e["name"]: e["plot"] for e in present}, save=False)
 
         frames_with_obj = int(data.active_mask.sum())
         self.lbl_status.setText(
             f"Loaded: {data.mf4_path.name} | Frames: {data.total_frames} | "
-            f"Obj Frames: {frames_with_obj} | Channels: {len(data.all_channels)}"
+            f"Obj Frames: {frames_with_obj} | Channels: {len(data.all_channels)} | {data.summary}"
         )
+        self.lbl_status.setToolTip("\n".join(data.report))   # 信号解析诊断：哪些找到了、车道左右符号怎么判的
 
         self._ignore_slider_change = True
         self.slider.setMinimum(0)
@@ -811,6 +870,82 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
             self._color_map[name] = free[0] if free else PALETTE[len(self._color_map) % len(PALETTE)]
         return self._color_map[name]
 
+    LAYOUT_FILE = Path(__file__).with_name(".layout_3d.json")
+
+    def _apply_split_preset(self, ratio):
+        self.main_split.setSizes([int(ratio[0] * 20), int(ratio[1] * 20)])
+        self._save_layout()
+
+    @staticmethod
+    def _ratios(sp) -> list:
+        sz = sp.sizes()
+        tot = float(sum(sz)) or 1.0
+        return [round(x / tot, 4) for x in sz]
+
+    def _save_layout(self):
+        try:
+            self.LAYOUT_FILE.write_text(json.dumps({
+                "main": self._ratios(self.main_split),
+                "right": self._ratios(self.right_split),
+                "stacked": self._is_stacked(),
+            }), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _restore_layout(self):
+        try:
+            d = json.loads(self.LAYOUT_FILE.read_text(encoding="utf-8"))
+            for sp, key in ((self.main_split, "main"), (self.right_split, "right")):
+                r = d.get(key)
+                if isinstance(r, list) and len(r) == 2 and sum(r) > 0:
+                    sp.setSizes([int(x * 1000) for x in r])
+            if d.get("stacked") is False:
+                self.cmb_layout.setCurrentIndex(1)
+        except Exception:
+            pass
+
+    STRIP_PAD = 0.10   # 分行模式：每行上下留白（行高=1）
+
+    def _is_stacked(self) -> bool:
+        return self.cmb_layout.currentIndex() == 0
+
+    @staticmethod
+    @staticmethod
+    def _short_name(name: str, n: int = 36) -> str:
+        s = name
+        for pre in ("foton_socfunc_", "A2L_SOC_", "PP_"):
+            if s.startswith(pre):
+                s = s[len(pre):]
+        for a, b in ((".Planning_Trajectory_BYTE_BUS.Planning_Trajectory_", ".Traj."), (".Estimn.", "."),
+                     ("FusionLane.", "Lane."), ("FusionObj.", "Obj.")):
+            s = s.replace(a, b)
+        return s if len(s) <= n else "…" + s[-(n - 1):]
+
+    def _on_layout_changed(self, *_):
+        stacked = self._is_stacked()
+        self.chk_readout.setEnabled(not stacked)
+        self.chk_dotlabels.setEnabled(not stacked)
+        self.chk_norm.setEnabled(not stacked)
+        self.wave_plot.showGrid(x=True, y=not stacked, alpha=0.3)
+        vb = self.wave_plot.getPlotItem().getViewBox()
+        vb.setMouseEnabled(x=True, y=not stacked)
+        ax = self.wave_plot.getAxis("left")
+        if stacked:
+            ax.setWidth(250)
+            ax.setStyle(tickFont=QtGui.QFont("Consolas", 7), tickTextOffset=6,
+                         textFillLimits=[(0, 10.0)])   # 不要自动丢弃“挤”的刻度文字
+        else:
+            ax.setTicks(None)
+            ax.setWidth(None)
+            ax.setStyle(tickFont=None, tickTextOffset=3,
+                         textFillLimits=[(0, 0.8), (2, 0.6), (4, 0.4), (6, 0.2)])
+        self._rebuild_curves()
+
+    def _clear_sep_lines(self):
+        for ln in self._sep_lines:
+            self.wave_plot.removeItem(ln)
+        self._sep_lines = []
+
     def _sync_curves(self):
         if not self.data:
             return
@@ -818,14 +953,20 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
             self.watch_names[r] for r in range(self.sig_table.rowCount())
             if self.sig_table.item(r, 0).checkState() == Checked
         ]
+        stacked = self._is_stacked()
+        if stacked and [n for n in self.curves] != [n for n in checked if n in self.curves or self.data.get_series(n) is not None]:
+            self._drop_all_curves()   # 分行模式下行号随勾选集合变化，整体重排
         changed = False
         for name in list(self.curves):
             if name not in checked:
                 self._drop_curve(name)
                 changed = True
-        norm = self.chk_norm.isChecked()
+        norm = self.chk_norm.isChecked() or stacked
+        n_total = len([n for n in checked if n in self.curves or self.data.get_series(n) is not None])
+        row = 0
         for name in checked:
             if name in self.curves:
+                row += 1
                 continue
             series = self.data.get_series(name)
             if series is None:
@@ -833,17 +974,33 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
             ts, vals = series
             lo = hi = None
             plot_vals = vals
+            off, base, k = 0.0, 0.0, 1.0
             if norm:
                 lo, hi = float(np.nanmin(vals)), float(np.nanmax(vals))
                 plot_vals = (vals - lo) / (hi - lo) if hi > lo else np.full_like(vals, 0.5)  # 常量信号画在中间
+            if stacked:
+                off = float(n_total - 1 - row)           # 第一个信号在最上面
+                base, k = self.STRIP_PAD, 1.0 - 2 * self.STRIP_PAD
+                plot_vals = off + base + k * plot_vals
+            row += 1
             color = self._pick_color(name)
-            self.curves[name] = self.wave_plot.plot(ts, plot_vals, pen=pg.mkPen(color, width=1.8), name=name)
+            self.curves[name] = self.wave_plot.plot(
+                ts, plot_vals, pen=pg.mkPen(color, width=1.6 if stacked else 1.8), name=name)
             self.curve_meta[name] = {
                 "color": color, "brush": pg.mkBrush(color), "lo": lo, "hi": hi,
+                "off": off, "base": base, "k": k,
                 "tmin": float(ts[0]), "tmax": float(ts[-1]),
                 "ymin": float(np.nanmin(plot_vals)), "ymax": float(np.nanmax(plot_vals)),
             }
             changed = True
+        if stacked:
+            self._clear_sep_lines()
+            for y in range(1, len(self.curves)):
+                ln = pg.InfiniteLine(pos=float(y), angle=0, pen=pg.mkPen((90, 100, 115, 160), width=1))
+                self.wave_plot.addItem(ln, ignoreBounds=True)
+                self._sep_lines.append(ln)
+        else:
+            self._clear_sep_lines()
         if changed:
             self._fit_view()   # 曲线集合变化（含切换 Normalize）后自动缩放到最佳视图
         self._update_cursor_readout()
@@ -861,10 +1018,13 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
             return
         x0 = min(m["tmin"] for m in metas)
         x1 = max(m["tmax"] for m in metas)
-        ys0 = [m["ymin"] for m in metas if np.isfinite(m["ymin"])]
-        ys1 = [m["ymax"] for m in metas if np.isfinite(m["ymax"])]
         if x1 > x0:
             vb.setXRange(x0, x1, padding=0.02)
+        if self._is_stacked():
+            vb.setYRange(0.0, float(len(metas)), padding=0.0)
+            return
+        ys0 = [m["ymin"] for m in metas if np.isfinite(m["ymin"])]
+        ys1 = [m["ymax"] for m in metas if np.isfinite(m["ymax"])]
         if ys0 and ys1:
             y0, y1 = min(ys0), max(ys1)
             if y1 - y0 < 1e-12:
@@ -877,10 +1037,40 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
     def _plot_y(meta: dict, v: float) -> float:
         if meta["lo"] is None:
             return v
-        return (v - meta["lo"]) / (meta["hi"] - meta["lo"]) if meta["hi"] > meta["lo"] else 0.5
+        n = (v - meta["lo"]) / (meta["hi"] - meta["lo"]) if meta["hi"] > meta["lo"] else 0.5
+        return meta["off"] + meta["base"] + meta["k"] * n
+
+    def _update_stacked_cursor(self):
+        """分行模式：左轴每行显示 信号名 + 游标处真实值；圆点标在各自曲线上。"""
+        ax = self.wave_plot.getAxis("left")
+        self.readout.hide()
+        self._dot_data = []
+        self._layout_dot_labels()
+        if not self.curves:
+            ax.setTicks([[]])
+            self.cursor_dots.clear()
+            return
+        t = float(self.data.timestamps[self.current_frame])
+        xs, ys, brushes, ticks = [], [], [], []
+        for name in self.curves:
+            meta = self.curve_meta[name]
+            v = self.data.value_at(name, t)
+            mid = meta["off"] + 0.5
+            if v is None:
+                ticks.append((mid, f"{self._short_name(name)}  --"))
+                continue
+            xs.append(t)
+            ys.append(self._plot_y(meta, v))
+            brushes.append(meta["brush"])
+            ticks.append((mid, f"{self._short_name(name)}  {self.data.format_value(name, v)}"))
+        self.cursor_dots.setData(x=xs, y=ys, brush=brushes)
+        ax.setTicks([ticks])
 
     def _update_cursor_readout(self):
         if not self.data or not self.data.total_frames:
+            return
+        if self._is_stacked():
+            self._update_stacked_cursor()
             return
         want_panel = self.chk_readout.isChecked()
         want_labels = self.chk_dotlabels.isChecked()
@@ -986,40 +1176,25 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
                 item.setVisible(False)
 
     # ================= 每帧刷新 =================
-    def _build_obstacle_rows_and_labels(self, objs, scalars):
-        p0_id = int(round(scalars.get("A2L_P0_ID", 0)))
-        p0_exist = scalars.get("A2L_APL_ACC_targetExistP0", 0.0) > 0.5
-        p0_dist = scalars.get("A2L_APL_ACC_DistTargRel", -999.0)
-        idp2 = int(round(scalars.get("A2L_APL_ACC_IDP2", -1)))
-        idp3 = int(round(scalars.get("A2L_APL_ACC_IDP3", -1)))
-
-        active_rows: list[tuple[float, list[str]]] = []
-        slot_labels: dict[int, str] = {}
-        for i in range(cfg.MAX_OBJECTS):
-            oid = int(round(objs["id"][i]))
-            dx, dy = float(objs["dx"][i]), float(objs["dy"][i])
-            if abs(dx) < 0.1 and abs(dy) < 0.1:
-                continue
-            is_p0 = (p0_id > 0 and oid == p0_id) or (p0_exist and abs(dx - p0_dist) < 2.5 and abs(dy) < 2.2)
-            role = "P0" if is_p0 else ("P2/3" if (oid > 0 and oid in (idp2, idp3)) else "-")
-            row_vals = [
-                f"#{i+1}", role, str(oid),
-                f"{dx:.2f}", f"{dy:.2f}",
-                f"{objs['vx'][i]:.2f}", f"{objs['vy'][i]:.2f}",
-                f"{objs['ax'][i]:.2f}", f"{objs['ay'][i]:.2f}",
-                f"{objs['width'][i]:.2f}", f"{objs['hei'][i]:.2f}",
-                f"{objs['heading'][i]:.2f}",
-                str(int(round(objs["type"][i]))),
-                str(int(round(objs["sts"][i]))),
-                str(int(round(objs["lane"][i]))),
-                str(int(round(objs["fusn_src"][i]))),
-                str(int(round(objs["side_near"][i]))),
-            ]
-            active_rows.append((dx, row_vals))
+    def _build_fusion_rows(self, objs):
+        """障碍物表 / 3D 标签：只用 FusionObj.Obj[i]。Kind: obj = 有尺寸的目标，pt = 0.5x0.5、高度 0 的点目标。"""
+        g = lambda k, i, fmt="{:.2f}": fmt.format(float(objs[k][i])) if k in objs else "-"
+        gi = lambda k, i: str(int(round(float(objs[k][i])))) if k in objs else "-"
+        rows = []
+        labels: dict[int, str] = {}
+        for i in np.flatnonzero(objs["f_act"]):
+            i = int(i)
+            is_pt = (objs["f_width"][i] <= cfg.POINT_OBJ_MAX_SIZE and objs["f_length"][i] <= cfg.POINT_OBJ_MAX_SIZE
+                     and objs["f_hei"][i] <= cfg.POINT_OBJ_MAX_HEI)
+            row = [f"F{i}", "pt" if is_pt else "obj", gi("f_id", i),
+                   g("f_lgt", i), g("f_lat", i), g("f_width", i), g("f_length", i), g("f_hei", i),
+                   g("f_vlgt", i), g("f_vlat", i), g("f_algt", i), g("f_alat", i), g("f_agdir", i),
+                   gi("f_typ", i), gi("f_sts", i), gi("f_fusn", i), gi("f_side", i)]
+            rows.append((float(objs["f_lgt"][i]), row))
             if self.selected_label_cols:
-                slot_labels[i] = ", ".join(row_vals[c] for c in self.selected_label_cols)
-        active_rows.sort(key=lambda it: it[0])
-        return active_rows, slot_labels
+                labels[i] = ", ".join(row[c] for c in self.selected_label_cols)
+        rows.sort(key=lambda it: (it[1][1] == "pt", it[0]))      # 真目标在前，点目标沉底
+        return rows, labels
 
     def _refresh_obs_table(self, active_rows):
         n = len(active_rows)
@@ -1038,12 +1213,12 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         self._obs_shown = n
         tbl.setUpdatesEnabled(True)
 
-    def _refresh_lane_table(self, scalars):
+    def _refresh_lane_table(self, scalars, polys=None):
         fmt = self.data.format_value
-        prefixes = list(cfg.LANE_GROUPS.values())
-        for r, attr in enumerate(cfg.LANE_ATTRS):
-            for c_idx, prefix in enumerate(prefixes):
-                name = f"{prefix}.{attr}"
+        labels = list(cfg.LANE_GROUPS.keys())
+        for r, attr in enumerate(self.lane_rows):
+            for c_idx, label in enumerate(labels):
+                name = self.data.lane_name_map.get((label, attr), "")
                 text = fmt(name, scalars[name]) if name in scalars else "-"
                 it = self.lane_table.item(r, c_idx + 1)
                 if it.text() != text:
@@ -1069,17 +1244,44 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         self.lbl_time.setText(f"t = {t:.3f}s | Frame {idx} / {self.data.total_frames - 1}")
         self._update_cursor_readout()
 
-        active_rows, slot_labels = self._build_obstacle_rows_and_labels(objs, scalars)
+        polys = self.data.get_polys(idx)
+        if "f_act" in objs:
+            active_rows, f_labels = self._build_fusion_rows(objs)
+        else:
+            active_rows, f_labels = [], {}
         tab_idx = self.tabs.currentIndex()
         if tab_idx == 0:
             self._refresh_obs_table(active_rows)
         elif tab_idx == 1:
-            self._refresh_lane_table(scalars)
+            self._refresh_lane_table(scalars, polys)
         else:
             self._update_signal_values()
 
-        self.scene_3d.update_scene(objs, scalars, slot_labels)
+        try:
+            self.scene_3d.update_scene(objs, scalars, {"fusion": f_labels}, polys)
+        except Exception as e:   # PyQt6 里槽函数的未捕获异常会直接让程序退出，这里只报错不崩
+            import traceback
+            traceback.print_exc()
+            self.lbl_status.setText(f"3D render error: {e!r}")
         self.frameChanged.emit(idx, t)
+
+
+_LAST_FILE = Path(__file__).with_name(".last_mf4.txt")
+
+
+def _read_last_file():
+    try:
+        t = _LAST_FILE.read_text(encoding="utf-8").strip()
+        return Path(t) if t else None
+    except Exception:
+        return None
+
+
+def _write_last_file(p: Path):
+    try:
+        _LAST_FILE.write_text(str(p), encoding="utf-8")
+    except Exception:
+        pass
 
 
 class Main3DWindow(QtWidgets.QMainWindow):
@@ -1092,8 +1294,28 @@ class Main3DWindow(QtWidgets.QMainWindow):
         self.analyzer = Scene3DAnalyzerWidget(self)
         self.setCentralWidget(self.analyzer)
 
-        if cfg.DEFAULT_MF4_PATH.exists():
-            self.analyzer.load_mf4(cfg.DEFAULT_MF4_PATH)
+        # 启动时自动找文件：命令行参数 > 上次打开的 > config.DEFAULT_MF4_PATH > 弹出选择框
+        # 先把窗口显示出来，再过 300ms 开始加载（加载本身在后台线程里）。
+        self.analyzer.lbl_status.setText("窗口已就绪，正在准备加载文件 ...")
+        QtCore.QTimer.singleShot(300, self._autoload)
+
+    def _autoload(self):
+        start = None
+        for a in sys.argv[1:]:
+            if a.lower().endswith(".mf4") and Path(a).exists():
+                start = Path(a)
+                break
+        if start is None:
+            last = _read_last_file()
+            if last is not None and last.exists():
+                start = last
+            elif cfg.DEFAULT_MF4_PATH.exists():
+                start = cfg.DEFAULT_MF4_PATH
+        if start is not None:
+            self.analyzer.load_mf4(start)
+        else:
+            self.analyzer.lbl_status.setText("未加载文件：点 Open MF4... 选择，或把 .MF4 拖进窗口")
+            QtCore.QTimer.singleShot(100, self.analyzer._choose_file)
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls():
