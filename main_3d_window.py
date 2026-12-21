@@ -497,10 +497,27 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
     # ================= 文件加载 =================
     def _choose_file(self):
         fname, _ = QtWidgets.QFileDialog.getOpenFileName(
-            self, "Select MF4 File", str((_read_last_file() or cfg.DEFAULT_MF4_PATH).parent), "MF4 Files (*.mf4 *.MF4)"
+            self, "Select MF4 / ASC File", str((_read_last_file() or cfg.DEFAULT_MF4_PATH).parent), "MF4 / ASC Files (*.mf4 *.MF4 *.asc *.ASC)"
         )
         if fname:
             self.load_mf4(Path(fname))
+
+    def _find_dbc(self, asc: Path):
+        """DBC 查找顺序：命令行 --dbc 路径 > config.DBC_PATH > asc 同目录 *.dbc > 弹窗选择"""
+        cands = []
+        if "--dbc" in sys.argv:
+            try:
+                cands.append(Path(sys.argv[sys.argv.index("--dbc") + 1]))
+            except IndexError:
+                pass
+        cands.append(Path(cfg.DBC_PATH))
+        cands += sorted(asc.parent.glob("*.dbc"))
+        for c in cands:
+            if c.exists():
+                return c
+        fname, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, f"找不到 DBC（{cfg.DBC_PATH}），请选择 {asc.name} 对应的 DBC", str(asc.parent), "DBC Files (*.dbc *.DBC)")
+        return Path(fname) if fname else None
 
     def load_mf4(self, path: Path):
         if not path.exists():
@@ -508,11 +525,17 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
             return
         if self.is_playing:
             self.toggle_play()
+        dbc = None
+        if path.suffix.lower() == ".asc":
+            dbc = self._find_dbc(path)
+            if dbc is None:
+                self.lbl_status.setText("已取消：.asc 需要指定 DBC 文件")
+                return
         self.btn_open.setEnabled(False)
         self.slider.setEnabled(False)
         self.lbl_status.setText(f"Loading {path.name}...")
         _write_last_file(path)
-        self.worker = MF4LoaderWorker(path, dt=cfg.BASE_DT)
+        self.worker = MF4LoaderWorker(path, dt=cfg.BASE_DT, dbc_path=dbc)
         self.worker.progress.connect(self.lbl_status.setText)
         self.worker.loaded.connect(self._on_loaded)
         self.worker.failed.connect(self._on_failed)
@@ -521,11 +544,18 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
     def _on_failed(self, msg: str):
         self.btn_open.setEnabled(True)
         self.lbl_status.setText(f"Error: {msg}")
+        print("[load failed]", msg, flush=True)
+        QtWidgets.QMessageBox.warning(self, "加载失败", msg)
 
     def _on_loaded(self, data: MF4SceneData):
         self.btn_open.setEnabled(True)
         old = self.data
         self.data = data
+        self.current_frame = 0            # 换文件：旧文件的帧号可能超出新文件范围
+        if self.is_playing:               # 播放中换文件：先停掉
+            self.is_playing = False
+            self.timer.stop()
+            self.btn_play.setText("Play")
         if old is not None:
             old.close()
 
@@ -775,7 +805,7 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
     def _update_signal_values(self):
         if not self.data or not self.data.total_frames or not self.watch_names:
             return
-        t = float(self.data.timestamps[self.current_frame])
+        t = float(self.data.timestamps[min(self.current_frame, len(self.data.timestamps) - 1)])
         fmt = self.data.format_value
         self.sig_table.blockSignals(True)
         for r, name in enumerate(self.watch_names):
@@ -1049,7 +1079,7 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
             self._dot_data = []
             self._layout_dot_labels()
             return
-        t = float(self.data.timestamps[self.current_frame])
+        t = float(self.data.timestamps[min(self.current_frame, len(self.data.timestamps) - 1)])
         xs, ys, brushes, ticks, dots = [], [], [], [], []
         for name in self.curves:
             meta = self.curve_meta[name]
@@ -1084,7 +1114,7 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
             self._last_readout = ""
             self._layout_dot_labels()
             return
-        t = float(self.data.timestamps[self.current_frame])
+        t = float(self.data.timestamps[min(self.current_frame, len(self.data.timestamps) - 1)])
         xs, ys, brushes, rows, dots = [], [], [], [], []
         for name in self.curves:
             meta = self.curve_meta[name]
@@ -1308,7 +1338,7 @@ class Main3DWindow(QtWidgets.QMainWindow):
     def _autoload(self):
         start = None
         for a in sys.argv[1:]:
-            if a.lower().endswith(".mf4") and Path(a).exists():
+            if a.lower().endswith((".mf4", ".asc")) and Path(a).exists():
                 start = Path(a)
                 break
         if start is None:
@@ -1320,7 +1350,7 @@ class Main3DWindow(QtWidgets.QMainWindow):
         if start is not None:
             self.analyzer.load_mf4(start)
         else:
-            self.analyzer.lbl_status.setText("未加载文件：点 Open MF4... 选择，或把 .MF4 拖进窗口")
+            self.analyzer.lbl_status.setText("未加载文件：点 Open MF4... 选择，或把 .MF4 / .asc 拖进窗口")
             QtCore.QTimer.singleShot(100, self.analyzer._choose_file)
 
     def dragEnterEvent(self, event):
@@ -1330,7 +1360,7 @@ class Main3DWindow(QtWidgets.QMainWindow):
     def dropEvent(self, event):
         for url in event.mimeData().urls():
             p = Path(url.toLocalFile())
-            if p.suffix.lower() == ".mf4":
+            if p.suffix.lower() in (".mf4", ".asc"):
                 self.analyzer.load_mf4(p)
                 break
 

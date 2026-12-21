@@ -30,6 +30,176 @@ def _clean(a: np.ndarray) -> np.ndarray:
     return np.nan_to_num(a, nan=0.0, posinf=0.0, neginf=0.0)
 
 
+class _MiniDbc:
+    """自带的最小 DBC 解析器（不依赖 cantools）：BO_ / SG_（含 M、mN 多路复用、Intel/Motorola、有无符号、factor/offset）/ SIG_VALTYPE_(float/double)。"""
+    _SG = re.compile(r"^\s*SG_\s+(\S+)\s*(M|m\d+M?)?\s*:\s*(\d+)\|(\d+)@([01])([+-])\s*\(([^,]+),([^)]+)\)")
+    _BO = re.compile(r"^BO_\s+(\d+)\s+(\S+)\s*:\s*(\d+)")
+    _LS = re.compile(r'^BA_\s+"SystemSignalLongSymbol"\s+SG_\s+(\d+)\s+(\S+)\s+"([^"]+)"')
+    _VT = re.compile(r"^SIG_VALTYPE_\s+(\d+)\s+(\S+)\s*:\s*(\d+)")
+
+    def __init__(self, path):
+        import struct
+        self._struct = struct
+        self.msgs = {}
+        cur = None
+        vt = {}
+        longn = {}
+        sigs_by_msg = {}
+        for line in open(path, "r", errors="ignore"):
+            m = self._BO.match(line)
+            if m:
+                raw_id = int(m.group(1))
+                key = (raw_id & 0x1FFFFFFF, raw_id >= 0x80000000)
+                cur = sigs_by_msg.setdefault(key, [])
+                continue
+            m = self._SG.match(line)
+            if m and cur is not None:
+                name, mux, st, ln, order, sg, fac, off = m.groups()
+                cur.append([name, mux, int(st), int(ln), order == "1", sg == "-", float(fac), float(off), False])
+                continue
+            m = self._VT.match(line)
+            if m:
+                vt[(int(m.group(1)), m.group(2))] = int(m.group(3))
+                continue
+            m = self._LS.match(line)
+            if m:                      # 过长的信号名在 DBC 里被缩短，完整名放在 SystemSignalLongSymbol 属性里
+                longn[(int(m.group(1)) & 0x1FFFFFFF, m.group(2))] = m.group(3)
+        for key, sigs in sigs_by_msg.items():
+            mux_sig = next((x for x in sigs if x[1] == "M"), None)
+            rows = []
+            for name, mux, st, ln, intel, signed, fac, off, _ in sigs:
+                name = longn.get((key[0], name), name)
+                mid = None
+                if mux and mux != "M":
+                    mid = int(mux[1:].rstrip("M"))
+                rows.append((name, st, ln, intel, signed, fac, off, mid))
+            self.msgs[key] = (mux_sig, rows)
+        # float/double 标记（极少见）：按 raw_id 找回
+        self._float = {}
+        for (rid, sname), t in vt.items():
+            if t in (1, 2):
+                self._float[((rid & 0x1FFFFFFF, rid >= 0x80000000), sname)] = t
+
+    @staticmethod
+    def _raw(v_le, v_be, total, st, ln, intel):
+        if intel:
+            return (v_le >> st) & ((1 << ln) - 1)
+        pos = (st // 8) * 8 + (7 - st % 8)
+        return (v_be >> (total - pos - ln)) & ((1 << ln) - 1)
+
+    def decode(self, key, data):
+        ent = self.msgs.get(key)
+        if ent is None:
+            return None
+        mux_sig, rows = ent
+        v_le = int.from_bytes(data, "little")
+        v_be = int.from_bytes(data, "big")
+        total = len(data) * 8
+        cur_mux = None
+        if mux_sig is not None:
+            cur_mux = self._raw(v_le, v_be, total, mux_sig[2], mux_sig[3], mux_sig[4])
+        out = {}
+        for name, st, ln, intel, signed, fac, off, mid in rows:
+            if mid is not None and mid != cur_mux:
+                continue
+            if st + (ln if intel else 0) > total + 0 and intel and st + ln > total:
+                continue
+            raw = self._raw(v_le, v_be, total, st, ln, intel)
+            ft = self._float.get((key, name))
+            if ft == 1 and ln == 32:
+                raw = self._struct.unpack("<f" if intel else ">f", raw.to_bytes(4, "little" if intel else "big"))[0]
+            elif ft == 2 and ln == 64:
+                raw = self._struct.unpack("<d" if intel else ">d", raw.to_bytes(8, "little" if intel else "big"))[0]
+            elif signed and raw >= (1 << (ln - 1)):
+                raw -= (1 << ln)
+            out[name] = raw * fac + off
+        return out
+
+
+class _AscSig:
+    __slots__ = ("name", "timestamps", "samples")
+
+    def __init__(self, name, ts, vals):
+        self.name, self.timestamps, self.samples = name, ts, vals
+
+
+class _AscSource:
+    """把 .asc（原始 CAN 报文）+ .dbc 解码成和 asammdf.MDF 同样的最小接口：channels_db / select / get / close。
+    DBC 里的多路复用报文（MessageType）每个信号只在对应的复用值那一帧更新，这里按“更新时刻”存成稀疏序列，
+    后面统一用零阶保持重采样，和 MF4 完全同一条处理链。"""
+
+    def __init__(self, asc_path: Path, dbc_path: Path, tick=lambda m: None):
+        dbc_path = Path(dbc_path)
+        if not dbc_path.exists():
+            raise FileNotFoundError(f"DBC 文件不存在: {dbc_path}")
+        tick(f"loading DBC {dbc_path.name} ...")
+        db = _MiniDbc(dbc_path)
+        tick(f"DBC: {len(db.msgs)} messages; parsing ASC ...")
+        base, relative = 16, False
+        acc: dict[str, tuple[list, list]] = {}
+        n_ok = n_unknown = n_fail = 0
+        t_prev = 0.0
+        with open(asc_path, "r", errors="ignore") as f:
+            for line in f:
+                p = line.split()
+                if len(p) < 7:
+                    if line.startswith("base") and "dec" in line.split():
+                        base = 10
+                    if "relative" in line:
+                        relative = True
+                    continue
+                try:
+                    t = float(p[0])
+                    tok = p[2]
+                    ext = tok[-1] in "xX"
+                    fid = int(tok[:-1] if ext else tok, base)
+                    if p[3] not in ("Rx", "Tx") or p[4].lower() != "d":
+                        continue
+                    dlc = int(p[5])
+                    data = bytes(int(x, base) for x in p[6:6 + dlc])
+                except (ValueError, IndexError):
+                    continue
+                if relative:
+                    t += t_prev
+                    t_prev = t
+                try:
+                    r = db.decode((fid, ext), data)
+                except Exception:
+                    n_fail += 1
+                    continue
+                if r is None:
+                    n_unknown += 1
+                    continue
+                n_ok += 1
+                for k, v in r.items():
+                    e = acc.get(k)
+                    if e is None:
+                        e = acc[k] = ([], [])
+                    e[0].append(t)
+                    e[1].append(v)
+        self._data = {}
+        for k, (ts, vs) in acc.items():
+            ts = np.asarray(ts, dtype=np.float64)
+            try:
+                vs = np.asarray(vs, dtype=np.float64)
+            except (TypeError, ValueError):
+                continue
+            o = np.argsort(ts, kind="stable")
+            self._data[k] = (ts[o], vs[o])
+        self.channels_db = {k: None for k in self._data}
+        self.info = f"{n_ok} frames decoded, {n_unknown} not in DBC, {n_fail} undecodable"
+        tick(self.info)
+
+    def select(self, names, ignore_value2text_conversions=True):
+        return [_AscSig(n, *self._data[n]) for n in names if n in self._data]
+
+    def get(self, name, raw=False):
+        return _AscSig(name, *self._data[name])
+
+    def close(self):
+        self._data = {}
+
+
 class MF4SceneData:
     """
     - 打开文件时只读通道目录（all_channels），任意通道都能浏览、搜索
@@ -47,14 +217,19 @@ class MF4SceneData:
             except Exception:
                 pass
 
-    def __init__(self, mf4_path: Path, dt: float = cfg.BASE_DT, progress=None):
+    def __init__(self, mf4_path: Path, dt: float = cfg.BASE_DT, progress=None, dbc_path=None):
         import time as _t
         self._t0 = _t.time()
         self._progress = progress
         self.mf4_path = Path(mf4_path)
         self.dt = dt
-        self._tick("opening MF4 ...")
-        self.mdf = MDF(self.mf4_path)
+        self.is_asc = self.mf4_path.suffix.lower() == ".asc"
+        if self.is_asc:
+            self._tick("opening ASC ...")
+            self.mdf = _AscSource(self.mf4_path, dbc_path or cfg.DBC_PATH, tick=self._tick)
+        else:
+            self._tick("opening MF4 ...")
+            self.mdf = MDF(self.mf4_path)
         self._tick("opened")
         self._avail: set[str] = set(self.mdf.channels_db.keys())
         self.all_channels: list[str] = sorted(self._avail, key=str.lower)
@@ -66,6 +241,7 @@ class MF4SceneData:
 
         self.timestamps = np.array([], dtype=np.float64)
         self.obj_arrays: dict[str, np.ndarray] = {}      # A2L_Object_*  (n_frames, 32)
+        self.obj_profile = ""
         self.fobj_arrays: dict[str, np.ndarray] = {}     # FusionObj     (n_frames, 32)，含布尔矩阵 "act"
         self.poly_arrays: dict[str, dict[str, np.ndarray]] = {}   # layer -> label -> (n_frames, 6) [range,c0..c3,colour]，c* 已乘左右符号
         self.lane_signs: dict[str, int] = {}
@@ -220,13 +396,27 @@ class MF4SceneData:
 
     # ---------------- 场景数据 ----------------
     def _resolve_fusion_objects(self) -> dict[str, list]:
-        names = {
-            field: [self.resolve(cfg.FUSION_OBJ_TEMPLATE.format(i=i, field=suffix))
-                    for i in range(cfg.MAX_OBJECTS)]
-            for field, suffix in cfg.FUSION_OBJ_FIELDS.items()
-        }
-        ok_pos = sum(1 for a, b in zip(names["lat"], names["lgt"]) if a and b)
-        return names if ok_pos > 0 else {}
+        """逐套尝试 cfg.OBJ_PROFILES（FusionObj / A2L_Object ...），选能解析到位置通道最多的一套。"""
+        profiles = list(getattr(cfg, "OBJ_PROFILES", None) or [
+            {"name": "FusionObj", "template": cfg.FUSION_OBJ_TEMPLATE, "base": 0, "fields": cfg.FUSION_OBJ_FIELDS}])
+        forced = getattr(cfg, "OBJ_SOURCE", "auto")
+        if forced != "auto":
+            profiles = [p for p in profiles if p["name"] == forced] or profiles
+        best, best_score, scores = None, 0, []
+        for pf in profiles:
+            base = pf.get("base", 0)
+            names = {field: [self.resolve(pf["template"].format(i=i + base, field=suffix))
+                             for i in range(cfg.MAX_OBJECTS)]
+                     for field, suffix in pf["fields"].items()}
+            score = sum(1 for a, b in zip(names.get("lat", []), names.get("lgt", [])) if a and b)
+            scores.append(f"{pf['name']}={score}")
+            if score > best_score:
+                best, best_score = (pf, names), score
+        self.report.append("object source candidates: " + ", ".join(scores))
+        if not best:
+            return {}
+        self.obj_profile = best[0]["name"]
+        return best[1]
 
     def _resolve_polys(self) -> dict[str, dict[str, dict]]:
         out: dict[str, dict[str, dict]] = {}
@@ -253,7 +443,12 @@ class MF4SceneData:
         self.lane_name_map = {}
         for label, prefix in cfg.LANE_GROUPS.items():
             for attr in cfg.LANE_ATTRS:
-                real = self.resolve(f"{prefix}.{attr}")
+                cands = [f"{prefix}.{attr}"]
+                alt_p = getattr(cfg, "LANE_ALT_PREFIX", {}).get(label)
+                alt_s = getattr(cfg, "LANE_ALT_ATTRS", {}).get(attr)
+                if alt_p and alt_s:
+                    cands.append(f"{alt_p}_{alt_s}")
+                real = self.resolve(cands)
                 if real:
                     self.lane_names.append(real)
                     self.lane_name_map[(label, attr)] = real
@@ -309,7 +504,7 @@ class MF4SceneData:
         try:
             if fobj_names:
                 arrays = {}
-                for field in cfg.FUSION_OBJ_FIELDS:
+                for field in fobj_names:
                     scale = cfg.FUSION_OBJ_SCALES.get(field, 1.0)
                     mat = np.zeros((n_frames, cfg.MAX_OBJECTS), dtype=np.float64)
                     for i, nm in enumerate(fobj_names[field]):
@@ -317,6 +512,12 @@ class MF4SceneData:
                         if r is not None:
                             mat[:, i] = r * scale
                     arrays[field] = _clean(mat)
+                for field in cfg.FUSION_OBJ_FIELDS:         # 这套信号里没有的字段补 0，保证下游表格/3D 不缺键
+                    arrays.setdefault(field, np.zeros((n_frames, cfg.MAX_OBJECTS)))
+                if "length" not in fobj_names:              # 没有长度信号（A2L_Object）：点目标用 width，其余用默认车长
+                    w = arrays["width"]
+                    arrays["length"] = np.where(w <= cfg.POINT_OBJ_MAX_SIZE, w,
+                                                float(getattr(cfg, "OBJ_DEFAULT_LENGTH", 4.5)))
                 lat, lgt = arrays["lat"], arrays["lgt"]
                 arrays["act"] = (
                     ((np.abs(lat) >= cfg.OBJ_MIN_POS) | (np.abs(lgt) >= cfg.OBJ_MIN_POS))
@@ -470,13 +671,14 @@ class MF4SceneData:
             parts = []
             for field, lst in fobj_names.items():
                 parts.append(f"{field} {sum(1 for n in lst if n)}/{cfg.MAX_OBJECTS}")
-            rep.append("FusionObj: " + ", ".join(parts))
+            rep.append(f"Objects [{self.obj_profile}]: " + ", ".join(parts))
             sample = next((n for n in fobj_names["lat"] if n), None)
             if sample:
                 rep.append(f"  e.g. channel name in file: {sample}")
         else:
-            rep.append("FusionObj: NOT FOUND in this MF4 -> no obstacles drawn "
-                       f"(expected e.g. {cfg.FUSION_OBJ_TEMPLATE.format(i=0, field=cfg.FUSION_OBJ_FIELDS['lat'])})")
+            rep.append("Objects: NOT FOUND in this MF4 -> no obstacles drawn "
+                       f"(expected e.g. {cfg.FUSION_OBJ_TEMPLATE.format(i=0, field=cfg.FUSION_OBJ_FIELDS['lat'])} "
+                       "or A2L_Object_DY_1 / A2L_Object_DX_1)")
         for layer, spec in cfg.POLY_LAYERS.items():
             got = list(poly_names.get(layer, {}))
             miss = [k for k in spec["items"] if k not in got]
@@ -490,7 +692,7 @@ class MF4SceneData:
 
     @property
     def summary(self) -> str:
-        fo = "FusionObj ✓" if self.fobj_arrays else "FusionObj ✗"
+        fo = f"Obj[{self.obj_profile}] ✓" if self.fobj_arrays else "Obj ✗"
         lanes = " ".join(f"{k}:{len(v)}" for k, v in self.poly_arrays.items()) or "no lane polys"
         return f"{fo} | {lanes}"
 
@@ -524,13 +726,14 @@ class MF4LoaderWorker(QtCore.QThread):
     failed = Signal(str)
     progress = Signal(str)
 
-    def __init__(self, path: Path, dt: float = cfg.BASE_DT):
+    def __init__(self, path: Path, dt: float = cfg.BASE_DT, dbc_path=None):
         super().__init__()
         self.path = Path(path)
         self.dt = dt
+        self.dbc_path = dbc_path
 
     def run(self):
         try:
-            self.loaded.emit(MF4SceneData(self.path, self.dt, progress=self.progress.emit))
+            self.loaded.emit(MF4SceneData(self.path, self.dt, progress=self.progress.emit, dbc_path=self.dbc_path))
         except Exception as e:
             self.failed.emit(str(e))
