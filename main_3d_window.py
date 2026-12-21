@@ -146,9 +146,9 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         self.chk_readout.setChecked(True)
         self.chk_readout.toggled.connect(lambda _: self._update_cursor_readout())
         pbar.addWidget(self.chk_readout)
-        self.chk_dotlabels = QtWidgets.QCheckBox("Dot labels (叠加)")
+        self.chk_dotlabels = QtWidgets.QCheckBox("Dot labels")
         self.chk_dotlabels.setToolTip("在游标处每个圆点旁边直接标出 字段名 + 数值（自动错开避免重叠）")
-        self.chk_dotlabels.setChecked(False)   # 默认关：叠加模式下标签容易互相遮挡
+        self.chk_dotlabels.setChecked(True)
         self.chk_dotlabels.toggled.connect(lambda _: self._update_cursor_readout())
         pbar.addWidget(self.chk_dotlabels)
         pbar.addStretch(1)
@@ -924,15 +924,14 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
     def _on_layout_changed(self, *_):
         stacked = self._is_stacked()
         self.chk_readout.setEnabled(not stacked)
-        self.chk_dotlabels.setEnabled(not stacked)
         self.chk_norm.setEnabled(not stacked)
         self.wave_plot.showGrid(x=True, y=not stacked, alpha=0.3)
         vb = self.wave_plot.getPlotItem().getViewBox()
         vb.setMouseEnabled(x=True, y=not stacked)
         ax = self.wave_plot.getAxis("left")
         if stacked:
-            ax.setWidth(250)
-            ax.setStyle(tickFont=QtGui.QFont("Consolas", 7), tickTextOffset=6,
+            ax.setWidth(400)
+            ax.setStyle(tickFont=QtGui.QFont("Consolas", 10), tickTextOffset=6,
                          textFillLimits=[(0, 10.0)])   # 不要自动丢弃“挤”的刻度文字
         else:
             ax.setTicks(None)
@@ -1044,14 +1043,14 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         """分行模式：左轴每行显示 信号名 + 游标处真实值；圆点标在各自曲线上。"""
         ax = self.wave_plot.getAxis("left")
         self.readout.hide()
-        self._dot_data = []
-        self._layout_dot_labels()
         if not self.curves:
             ax.setTicks([[]])
             self.cursor_dots.clear()
+            self._dot_data = []
+            self._layout_dot_labels()
             return
         t = float(self.data.timestamps[self.current_frame])
-        xs, ys, brushes, ticks = [], [], [], []
+        xs, ys, brushes, ticks, dots = [], [], [], [], []
         for name in self.curves:
             meta = self.curve_meta[name]
             v = self.data.value_at(name, t)
@@ -1062,9 +1061,13 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
             xs.append(t)
             ys.append(self._plot_y(meta, v))
             brushes.append(meta["brush"])
-            ticks.append((mid, f"{self._short_name(name)}  {self.data.format_value(name, v)}"))
+            vs = self.data.format_value(name, v)
+            ticks.append((mid, f"{self._short_name(name)}  {vs}"))
+            dots.append({"name": name, "x": t, "y": ys[-1], "color": meta["color"], "val": vs})
         self.cursor_dots.setData(x=xs, y=ys, brush=brushes)
         ax.setTicks([ticks])
+        self._dot_data = dots
+        self._layout_dot_labels()
 
     def _update_cursor_readout(self):
         if not self.data or not self.data.total_frames:
@@ -1123,7 +1126,7 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
             self.readout.raise_()
         self._place_readout()
 
-    MAX_DOT_LABELS = 12
+    MAX_DOT_LABELS = 60
     DOT_LABEL_SPACING_PX = 17
 
     def _get_dot_label(self, name: str, color: str) -> pg.TextItem:
@@ -1156,11 +1159,14 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
             for ypix, d in items:
                 item = self._get_dot_label(d["name"], d["color"])
                 flip = d["x"] > xa + 0.6 * (xb - xa)
-                name_html = _html.escape(d["name"])
+                name_html = _html.escape(d["name"] if not self._is_stacked() else self._short_name(d["name"], 28))
                 val_html = _html.escape(d["val"])
-                core = (f'<span style="color:{d["color"]};">{name_html}</span>'
-                        f'&nbsp;<b style="color:#ffffff;">{val_html}</b>')
-                html = (f'<div style="font-family:Consolas,\'Courier New\',monospace; font-size:11px;">'
+                if self._is_stacked():   # 分行：信号名已在左轴，圆点旁只标数值，字号放大
+                    core = f'<b style="color:#ffffff;">{val_html}</b>'
+                else:
+                    core = (f'<span style="color:{d["color"]};">{name_html}</span>'
+                            f'&nbsp;<b style="color:#ffffff;">{val_html}</b>')
+                html = (f'<div style="font-family:Consolas,\'Courier New\',monospace; font-size:{12 if self._is_stacked() else 11}px;">'
                         + (f'{core}&nbsp;&nbsp;' if flip else f'&nbsp;&nbsp;{core}') + '</div>')
                 if item._html != html:
                     item._html = html
