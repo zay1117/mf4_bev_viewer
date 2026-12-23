@@ -9,14 +9,17 @@ BASE_DT = 0.05       # 20Hz 基准步长（可改为 0.02 获得 50Hz）
 MAX_OBJECTS = 32     # FusionObj.Obj[0] ~ [31]
 
 # ---------------------------------------------------------------------
-# 本程序的可视化 / 表格 / 默认曲线，只使用 gfx 里画的这几组信号（不再使用任何独立的 A2L_* 信号）：
-#   FusionObj.Obj[i]  /  FusionLane.{ClsLe,ClsRi,SecClsLe,SecClsRi}  /  RoadEdge.{Left,Right}[0]
-#   OUT_DP.Planning_Trajectory_BYTE_BUS.Planning_Trajectory_*
-# 通道名前缀 foton_socfunc_ 有没有都能自动识别。
+# 【兼容版】可视化的每一类信息都支持“两套信号名”，打开文件时自动找到哪套用哪套（逐类判断，可以混用）：
+#   障碍物  : FusionObj.Obj[i].*                         或  A2L_Object_{DX,DY,Width,Hei,ID...}_i        (见 OBJ_PROFILES)
+#   车道线  : FusionLane.{ClsLe,ClsRi,SecClsLe,SecClsRi}  或  A2L_Lane_{L1,R1,L2,R2}_C0..C3 / DstLgtToEnd   (见 POLY_LAYERS)
+#   路沿    : RoadEdge.{Left,Right}[0]                    或  A2L_LaneMkr_RoadEdge_{Left,Right}.*
+#   规划轨迹: OUT_DP.Planning_Trajectory_*                或  A2L_LATC_Planning_Trajectory_* / A2L_DP_DCLC_Trajectory_*
+# 通道名前缀 foton_socfunc_ / xcp. 有没有都能自动识别。加载日志里会打印每一类最终用了哪套信号。
+# 想在这些候选后面再加一套自己的：在对应位置的列表里追加名字即可，找不到的会自动忽略。
 # ---------------------------------------------------------------------
-OBJ_FIELDS = {}          # 旧的 A2L_Object_* 已停用
+OBJ_FIELDS = {}          # 旧的“独立 A2L_Object 明细表”（已并入下面的 OBJ_PROFILES，不再需要）
 OBJ_SCALES = {}
-SCENE_SCALARS = []       # 旧的 A2L_P0_ID / A2L_APL_* 已停用
+SCENE_SCALARS = []       # 额外想显示的场景标量（通道名列表），默认不用
 
 # Lane Lines 页：四条车道线的信息表（FusionLane）
 LANE_GROUPS = {
@@ -108,6 +111,15 @@ FUSION_OBJ_SCALES = {}          # 字段 -> 缩放，缺省 1.0（gfx 里这些�
 #   A2L_Object 这套信号里没有“长度”，长度用 OBJ_DEFAULT_LENGTH（点目标用 width）。DX = 纵向、DY = 横向（左右符号会自动校验）。
 OBJ_SOURCE = "auto"
 OBJ_DEFAULT_LENGTH = 4.5        # 没有 Length 信号时，普通目标的车长 (m)
+# A2L_Object_* 的位置/尺寸在很多文件里（MF4 和 asc 都一样）是“厘米”：DX=3000 表示 30 m，Width=50 表示 0.5 m。
+#   "auto"：最大 |DX| 超过有效范围或典型宽度 >= 20 就判为厘米；"cm" / "m" 强制。加载日志里会打印判定结果 "A2L_Object unit: ..."
+A2L_OBJ_UNIT = "auto"
+A2L_OBJ_CM_SCALES = {"lat": 0.01, "lgt": 0.01, "width": 0.01, "hei": 0.01,
+                     "algt": 0.01, "alat": 0.01, "agdir": 0.001}      # 厘米 -> 米
+# 厘米模式下，取值范围两端是“无效/未收到”标记（DX: raw=0 → -8m、满量程 → 155.83m；DY: -10m / 10.47m），这些点不画
+A2L_OBJ_CM_INVALID = {"lgt": [-8.0, 155.83], "lat": [-10.0, 10.47]}
+OBJ_A2L_REQUIRE_ID = True      # A2L_Object 的空槽位 ID=0（位置是无效值，如 -8m / -10m），只显示 ID>0 的目标
+OBJ_DEFAULT_HEIGHT = 1.6        # 没有 Hei（或 Hei=0）时，普通目标画出来的高度 (m)
 OBJ_PROFILES = [
     {"name": "FusionObj", "template": FUSION_OBJ_TEMPLATE, "base": 0, "fields": FUSION_OBJ_FIELDS},
     {"name": "A2L_Object", "template": "A2L_Object_{field}_{i}", "base": 1, "fields": {

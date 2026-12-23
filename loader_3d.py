@@ -416,6 +416,25 @@ class MF4SceneData:
         return hold_resample(item[0], item[1], self.timestamps)
 
     # ---------------- 场景数据 ----------------
+    def _a2l_unit_scales(self, arrays) -> dict:
+        """A2L_Object_* 的位置/尺寸信号在不少文件里是“厘米”（DX=3000 表示 30m，Width=50 表示 0.5m），不是米。
+        cfg.A2L_OBJ_UNIT = "auto"：最大 |DX| 超过有效范围，或典型宽度 >= 20，就判为厘米；"cm" / "m" 可强制。"""
+        mode = getattr(cfg, "A2L_OBJ_UNIT", "auto")
+        if mode == "auto":
+            mx = float(np.nanmax(np.abs(arrays["lgt"]))) if arrays["lgt"].size else 0.0
+            w = arrays["width"][arrays["width"] > 0]
+            wm = float(np.median(w)) if w.size else 0.0
+            mode = "cm" if (mx > cfg.OBJ_MAX_LGT or wm >= 20) else "m"
+            self.report.append(f"  A2L_Object unit: {mode}  (auto: max|DX|={mx:.1f}, median width={wm:.2f})")
+        else:
+            self.report.append(f"  A2L_Object unit: {mode}  (forced by config)")
+        if mode != "cm":
+            return {}
+        sc = dict(getattr(cfg, "A2L_OBJ_CM_SCALES", {}))
+        for f_, v in sc.items():
+            arrays[f_] = arrays[f_] * v
+        return sc
+
     def _resolve_fusion_objects(self) -> dict[str, list]:
         """逐套尝试 cfg.OBJ_PROFILES（FusionObj / A2L_Object ...），选能解析到位置通道最多的一套。"""
         profiles = list(getattr(cfg, "OBJ_PROFILES", None) or [
@@ -440,11 +459,23 @@ class MF4SceneData:
         return best[1]
 
     def _resolve_polys(self) -> dict[str, dict[str, dict]]:
+        """每条曲线的 c0..c3/range/exist 都可以是候选列表（第 0 个 = gfx/Fusion 命名，后面是备用命名）。
+        先按 c0 判定“用哪一套”，其余系数尽量取同一套，避免把两套信号混在一条曲线里。"""
         out: dict[str, dict[str, dict]] = {}
         for layer, spec in cfg.POLY_LAYERS.items():
             items = {}
             for label, it in spec["items"].items():
-                nm = {k: self.resolve(it.get(k)) for k in ("range", "c0", "c1", "c2", "c3", "exist", "colour")}
+                c0 = it.get("c0")
+                src = None
+                if isinstance(c0, (list, tuple)):
+                    src = next((i for i, c in enumerate(c0) if self.resolve(c)), None)
+                nm = {}
+                for k in ("range", "c0", "c1", "c2", "c3", "exist", "colour"):
+                    cand = it.get(k)
+                    got = None
+                    if src is not None and isinstance(cand, (list, tuple)) and src < len(cand):
+                        got = self.resolve(cand[src])
+                    nm[k] = got or self.resolve(cand)
                 if nm["c0"] and (nm["range"] or "default_range" in it):
                     items[label] = nm
             if items:
@@ -535,16 +566,28 @@ class MF4SceneData:
                     arrays[field] = _clean(mat)
                 for field in cfg.FUSION_OBJ_FIELDS:         # 这套信号里没有的字段补 0，保证下游表格/3D 不缺键
                     arrays.setdefault(field, np.zeros((n_frames, cfg.MAX_OBJECTS)))
+                asc_sc = {}
+                if self.obj_profile == "A2L_Object":
+                    asc_sc = self._a2l_unit_scales(arrays)
                 if "length" not in fobj_names:              # 没有长度信号（A2L_Object）：点目标用 width，其余用默认车长
                     w = arrays["width"]
                     arrays["length"] = np.where(w <= cfg.POINT_OBJ_MAX_SIZE, w,
                                                 float(getattr(cfg, "OBJ_DEFAULT_LENGTH", 4.5)))
+                    # 这套信号的高度经常是 0：普通目标补一个默认高度，否则画出来是一张看不见的“纸片”
+                    big = w > cfg.POINT_OBJ_MAX_SIZE
+                    arrays["hei"] = np.where(big & (arrays["hei"] <= cfg.POINT_OBJ_MAX_HEI),
+                                             float(getattr(cfg, "OBJ_DEFAULT_HEIGHT", 1.6)), arrays["hei"])
                 lat, lgt = arrays["lat"], arrays["lgt"]
                 arrays["act"] = (
                     ((np.abs(lat) >= cfg.OBJ_MIN_POS) | (np.abs(lgt) >= cfg.OBJ_MIN_POS))
                     & (np.abs(lgt) <= cfg.OBJ_MAX_LGT) & (np.abs(lat) <= cfg.OBJ_MAX_LAT)
                 )
-                if getattr(cfg, "OBJ_REQUIRE_ID", False):
+                if asc_sc:                                   # DBC 里取值范围两端的值 = 无效标记（raw=0 / 满量程），不当真实目标
+                    for fld, bad in getattr(cfg, "A2L_OBJ_CM_INVALID", {}).items():
+                        for v in bad:
+                            arrays["act"] &= ~np.isclose(arrays[fld], v, atol=0.006)
+                if getattr(cfg, "OBJ_REQUIRE_ID", False) or (
+                        self.obj_profile == "A2L_Object" and getattr(cfg, "OBJ_A2L_REQUIRE_ID", True)):
                     arrays["act"] &= np.abs(arrays["id"]) > 0.5
                 self.fobj_arrays = arrays
         except Exception as e:
@@ -693,6 +736,22 @@ class MF4SceneData:
             for field, lst in fobj_names.items():
                 parts.append(f"{field} {sum(1 for n in lst if n)}/{cfg.MAX_OBJECTS}")
             rep.append(f"Objects [{self.obj_profile}]: " + ", ".join(parts))
+            fa = self.fobj_arrays
+            if fa:
+                act = fa["act"]
+                n_act = int(np.any(act, axis=1).sum())
+                line = f"  object frames with active targets: {n_act}/{self.total_frames}"
+                if act.any():
+                    line += (f" | lgt {fa['lgt'][act].min():.1f}~{fa['lgt'][act].max():.1f} m"
+                             f" lat {fa['lat'][act].min():.1f}~{fa['lat'][act].max():.1f} m"
+                             f" width~{np.median(fa['width'][act]):.2f} hei~{np.median(fa['hei'][act]):.2f}")
+                else:
+                    raw_l = np.nanmax(np.abs(fa['lgt'])) if fa['lgt'].size else 0
+                    raw_a = np.nanmax(np.abs(fa['lat'])) if fa['lat'].size else 0
+                    line += (f"  !! 没有任何“有效目标”：max|DX|={raw_l:.2f} max|DY|={raw_a:.2f}"
+                             f"（有效范围 |lgt|<={cfg.OBJ_MAX_LGT}, |lat|<={cfg.OBJ_MAX_LAT}, 位置>={cfg.OBJ_MIN_POS}；"
+                             "全是 0 说明这个文件里障碍物信号本身没有值）")
+                rep.append(line)
             sample = next((n for n in fobj_names["lat"] if n), None)
             if sample:
                 rep.append(f"  e.g. channel name in file: {sample}")
@@ -704,6 +763,8 @@ class MF4SceneData:
             got = list(poly_names.get(layer, {}))
             miss = [k for k in spec["items"] if k not in got]
             line = f"{layer}: {len(got)}/{len(spec['items'])} lines"
+            if got:
+                line += f"  [source: {poly_names[layer][got[0]]['c0']}]"
             if miss:
                 line += f"  (missing: {', '.join(miss)})"
             rep.append(line)
