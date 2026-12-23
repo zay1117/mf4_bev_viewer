@@ -242,6 +242,7 @@ class MF4SceneData:
         self.timestamps = np.array([], dtype=np.float64)
         self.obj_arrays: dict[str, np.ndarray] = {}      # A2L_Object_*  (n_frames, 32)
         self.obj_profile = ""
+        self.virtual: dict[str, dict] = {}                # 计算量：name -> {"expr","vars"}（只在内存里）
         self.fobj_arrays: dict[str, np.ndarray] = {}     # FusionObj     (n_frames, 32)，含布尔矩阵 "act"
         self.poly_arrays: dict[str, dict[str, np.ndarray]] = {}   # layer -> label -> (n_frames, 6) [range,c0..c3,colour]，c* 已乘左右符号
         self.lane_signs: dict[str, int] = {}
@@ -373,6 +374,26 @@ class MF4SceneData:
         if kind == "f32":
             return np.format_float_positional(np.float32(v), precision=7, unique=True, fractional=False, trim="-")
         return np.format_float_positional(v, precision=12, unique=True, fractional=False, trim="-")
+
+    # ---------------- 计算量（虚拟信号）：不写入文件，只在内存里和真实通道一样被使用 ----------------
+    def register_virtual(self, name: str, values, expr: str, variables: dict):
+        self._raw[name] = (self.timestamps.copy(), np.asarray(values, dtype=np.float64))
+        self._kind[name] = "f64"
+        self._bad.discard(name)
+        self._avail.add(name)
+        if name not in self.virtual:
+            self.all_channels.append(name)
+            self.all_channels.sort(key=str.lower)
+        self.virtual[name] = {"expr": expr, "vars": dict(variables)}
+
+    def unregister_virtual(self, name: str):
+        if name in self.virtual:
+            del self.virtual[name]
+            self._raw.pop(name, None)
+            self._kind.pop(name, None)
+            self._avail.discard(name)
+            if name in self.all_channels:
+                self.all_channels.remove(name)
 
     def has_signal(self, name: str) -> bool:
         return name in self._raw

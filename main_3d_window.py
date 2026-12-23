@@ -10,9 +10,11 @@ from qt_compat import QtWidgets, QtCore, QtGui, pg, Signal
 import config_3d as cfg
 from loader_3d import MF4SceneData, MF4LoaderWorker
 from renderer_3d import Scene3DWidget
+import calc_3d
 
 pg.setConfigOptions(antialias=False)  # 曲线抗锯齿很吃 CPU，波形图不需要
 
+VIRTUAL_FILE = Path(getattr(cfg, "VIRTUAL_FILE", Path.home() / ".mf4_viewer_calc.json"))
 WATCH_FILE = Path(getattr(cfg, "WATCH_FILE", Path.home() / ".mf4_viewer_watch.json"))
 CHAN_LIST_LIMIT = 5000   # 通道列表最多显示条数（继续输入关键字缩小范围即可）
 ADD_ALL_LIMIT = 200      # “Add all shown” 一次最多添加的数量
@@ -55,6 +57,7 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         self._dot_data: list[dict] = []
         self._sep_lines: list = []            # 分行模式下的行分隔线
         self.watch_names: list[str] = []      # 与 sig_table 行一一对应
+        self._virtual_defs: dict[str, dict] = self._read_virtuals()   # 计算量定义（全部，和当前文件无关）
         self._saved_missing: list[dict] = []  # 保存文件里、当前 MF4 没有的信号（保存时原样保留）
         self._chan_lower: list[str] = []
         self._chan_matches: list[str] = []
@@ -369,6 +372,9 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         self.sig_table.setColumnWidth(0, 46)
         self.sig_table.setColumnWidth(1, 340)
         self.sig_table.itemChanged.connect(self._on_sig_checked)
+        self.sig_table.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+        self.sig_table.customContextMenuRequested.connect(self._watch_menu)
+        self.sig_table.cellDoubleClicked.connect(self._watch_dbl)
         self.sig_table.itemSelectionChanged.connect(self._update_buttons)
         bl.addWidget(self.sig_table, stretch=1)
 
@@ -392,7 +398,14 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         self.btn_defaults = QtWidgets.QPushButton("Add defaults")
         self.btn_defaults.setToolTip("把 config_3d.EXTRA_SIGNALS 里的信号加入 Watch list（已有的不会重复）")
         self.btn_defaults.clicked.connect(self._add_default_watch)
-        for b in (self.btn_remove_sel, self.btn_remove_all, self.btn_plot_sel, self.btn_hide_plots):
+        self.btn_calc = QtWidgets.QPushButton("ƒ New calc…")
+        self.btn_calc.setToolTip("新建计算量：用多个信号做加减乘除 / 比例 / 与上一帧比较 等运算，得到一个虚拟信号（不写入文件）")
+        self.btn_calc.clicked.connect(lambda: self._open_calc())
+        self.btn_edit_calc = QtWidgets.QPushButton("Edit calc")
+        self.btn_edit_calc.setToolTip("编辑选中的计算量（也可以双击该行 / 右键）")
+        self.btn_edit_calc.clicked.connect(lambda: self._open_calc(edit=True))
+        for b in (self.btn_remove_sel, self.btn_remove_all, self.btn_plot_sel, self.btn_hide_plots,
+                  self.btn_calc, self.btn_edit_calc):
             row2.addWidget(b)
         row2.addStretch(1)
         row2.addWidget(self.btn_defaults)
@@ -571,6 +584,8 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         self.watch_names.clear()
         self.sig_table.setRowCount(0)
 
+        self._restore_virtuals(data)        # 计算量：对新文件重新计算（先于通道浏览器/观察列表恢复）
+
         # 通道浏览器
         self._chan_lower = [c.lower() for c in data.all_channels]
         self.search_box.clear()
@@ -653,6 +668,9 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         self.btn_remove_all.setEnabled(bool(self.watch_names))
         self.btn_hide_plots.setEnabled(bool(self.curves))
         self.btn_defaults.setEnabled(has_data)
+        self.btn_calc.setEnabled(has_data)
+        sel = self._selected_watch_rows()
+        self.btn_edit_calc.setEnabled(len(sel) == 1 and self.watch_names[sel[0]] in self._virtual_defs)
 
     def _apply_chan_filter(self):
         if not self.data:
@@ -726,11 +744,22 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
             chk.setCheckState(Checked if want else Unchecked)
             n_item = QtWidgets.QTableWidgetItem(n)
             n_item.setToolTip(n)
+            if n in self._virtual_defs:
+                n_item.setText("ƒ  " + n)
+                f = n_item.font()
+                f.setItalic(True)
+                n_item.setFont(f)
+                n_item.setForeground(QtGui.QBrush(QtGui.QColor("#4dd0e1")))
+                n_item.setToolTip(f"{n}\nƒ = {self._virtual_defs[n]['expr']}\n" +
+                                  "  ".join(f"{a}={c}" for a, c in self._virtual_defs[n]["vars"].items()))
             n_item.setFlags(QtCore.Qt.ItemFlag.ItemIsEnabled | sel)
             v_item = QtWidgets.QTableWidgetItem("-")
             v_item.setFont(mono)
             v_item.setTextAlignment(right)
             v_item.setFlags(QtCore.Qt.ItemFlag.ItemIsEnabled | sel)   # 整行都能点选（之前 Value/Plot 列点了选不中）
+            if n in self._virtual_defs:
+                for it_ in (chk, n_item, v_item):
+                    it_.setBackground(QtGui.QBrush(QtGui.QColor(0, 90, 110, 70)))
             self.sig_table.setItem(r, 0, chk)
             self.sig_table.setItem(r, 1, n_item)
             self.sig_table.setItem(r, 2, v_item)
@@ -814,6 +843,126 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
             if it.text() != s:
                 it.setText(s)
         self.sig_table.blockSignals(False)
+
+    # ================= 计算量（虚拟信号） =================
+    @staticmethod
+    def _read_virtuals() -> dict:
+        try:
+            raw = json.loads(VIRTUAL_FILE.read_text(encoding="utf-8"))
+            return {e["name"]: {"name": e["name"], "expr": e["expr"], "vars": dict(e.get("vars", {}))}
+                    for e in raw if isinstance(e, dict) and "name" in e and "expr" in e}
+        except Exception:
+            return {}
+
+    def _save_virtuals(self):
+        try:
+            VIRTUAL_FILE.write_text(json.dumps(list(self._virtual_defs.values()), ensure_ascii=False, indent=1),
+                                    encoding="utf-8")
+        except Exception:
+            pass
+
+    def _restore_virtuals(self, data):
+        """对新打开的文件重新计算所有已保存的计算量；这个文件里缺变量的会跳过（定义保留）。"""
+        todo = dict(self._virtual_defs)
+        for _ in range(3):                      # 计算量可以引用别的计算量，多轮解决先后顺序
+            for name, d in list(todo.items()):
+                try:
+                    vals = calc_3d.evaluate(data, d["expr"], d["vars"])
+                except calc_3d.CalcError:
+                    continue
+                data.register_virtual(name, vals, d["expr"], d["vars"])
+                todo.pop(name)
+        if todo:
+            self._flash(f"{len(todo)} 个计算量在当前文件中缺少变量，已跳过（定义保留）")
+
+    def _calc_selection(self) -> list[str]:
+        """对话框里“从选中的信号添加”用：Watch list 选中行 + 通道浏览器选中项"""
+        out = [self.watch_names[r] for r in self._selected_watch_rows()]
+        out += [i.data() for i in self.chan_view.selectedIndexes()]
+        return list(dict.fromkeys(out))
+
+    def _open_calc(self, edit=False):
+        if not self.data:
+            return
+        defn = None
+        preset = None
+        if edit:
+            rows = self._selected_watch_rows()
+            if len(rows) != 1 or self.watch_names[rows[0]] not in self._virtual_defs:
+                self._flash("先选中一个计算量（蓝色斜体）再编辑")
+                return
+            defn = self._virtual_defs[self.watch_names[rows[0]]]
+        else:
+            preset = self._calc_selection()[:6]
+        t = None
+        if self.data.total_frames:
+            t = float(self.data.timestamps[min(self.current_frame, self.data.total_frames - 1)])
+        dlg = calc_3d.CalcDialog(self, self.data, preset_channels=preset, edit=defn,
+                                 taken_names=set(self._virtual_defs), current_time=t)
+        dlg.set_selection_provider(self._calc_selection)
+        if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return
+        r = dlg.result_def
+        name = r["name"]
+        if defn and defn["name"] != name:           # 改名：旧的先删掉
+            self._remove_virtual(defn["name"], save=False)
+        self._virtual_defs[name] = {"name": name, "expr": r["expr"], "vars": r["vars"]}
+        self.data.register_virtual(name, r["values"], r["expr"], r["vars"])
+        self._save_virtuals()
+        self._chan_lower = [c.lower() for c in self.data.all_channels]
+        self._apply_chan_filter()
+        if name in self.watch_names:                # 已在 Watch list：刷新曲线 / 数值 / 提示
+            row = self.watch_names.index(name)
+            it = self.sig_table.item(row, 1)
+            it.setToolTip(f"{name}\nƒ = {r['expr']}\n" + "  ".join(f"{a}={c}" for a, c in r["vars"].items()))
+            self._drop_curve(name)
+            self._sync_curves()
+            self._update_signal_values()
+        else:
+            self._add_watch([name], {name: True})
+        self._flash(f"计算量 {name} 已{'更新' if defn else '创建'}")
+        self._update_tab_title()
+        self._update_buttons()
+
+    def _remove_virtual(self, name: str, save=True):
+        if name in self.watch_names:
+            row = self.watch_names.index(name)
+            self.watch_names.pop(row)
+            self.sig_table.removeRow(row)
+            self._drop_curve(name)
+        self.data.unregister_virtual(name)
+        self._virtual_defs.pop(name, None)
+        if save:
+            self._save_virtuals()
+            self._save_watch()
+            self._chan_lower = [c.lower() for c in self.data.all_channels]
+            self._apply_chan_filter()
+            self._fit_view()
+            self._update_cursor_readout()
+            self._update_tab_title()
+            self._update_buttons()
+
+    def _watch_dbl(self, row, col):
+        if 0 <= row < len(self.watch_names) and self.watch_names[row] in self._virtual_defs and col != 0:
+            self.sig_table.selectRow(row)
+            self._open_calc(edit=True)
+
+    def _watch_menu(self, pos):
+        row = self.sig_table.rowAt(pos.y())
+        menu = QtWidgets.QMenu(self)
+        if row >= 0:
+            if row not in self._selected_watch_rows():
+                self.sig_table.selectRow(row)
+            name = self.watch_names[row]
+            if name in self._virtual_defs:
+                menu.addAction("编辑计算量…", lambda: self._open_calc(edit=True))
+                menu.addAction("删除该计算量（定义也删除）", lambda: self._remove_virtual(name))
+                menu.addSeparator()
+            menu.addAction("用选中的信号新建计算量…", lambda: self._open_calc())
+            menu.addAction("Remove selected", self._remove_selected)
+        else:
+            menu.addAction("新建计算量…", lambda: self._open_calc())
+        menu.exec(self.sig_table.viewport().mapToGlobal(pos))
 
     # ---- 观察列表持久化 ----
     def _read_watch_file(self) -> list[dict]:
@@ -942,6 +1091,9 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
     @staticmethod
     @staticmethod
     def _short_name(name: str, n: int = 36) -> str:
+        if name.startswith(calc_3d.PREFIX):                  # 计算量：ƒ 标记 + 去掉 calc. 前缀
+            r = name[len(calc_3d.PREFIX):]
+            return "ƒ " + (r if len(r) <= n - 2 else "…" + r[-(n - 3):])
         s = name
         for pre in ("foton_socfunc_", "A2L_SOC_", "PP_"):
             if s.startswith(pre):
@@ -1013,8 +1165,18 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
                 plot_vals = off + base + k * plot_vals
             row += 1
             color = self._pick_color(name)
+            # 阶梯(零阶保持)：值在“下一个样本到来之前”保持不变，和右侧数值栏/游标读数一致。
+            # 否则样本稀疏的信号（几十秒才一个点的状态量）会被画成斜线，看起来像在渐变。
+            t_end = float(self.data.timestamps[-1]) if self.data.total_frames else float(ts[-1])
+            xs = np.repeat(ts, 2)[1:]
+            ys = np.repeat(plot_vals, 2)[:-1]
+            if t_end > xs[-1]:
+                xs = np.append(xs, t_end)
+                ys = np.append(ys, ys[-1])
             self.curves[name] = self.wave_plot.plot(
-                ts, plot_vals, pen=pg.mkPen(color, width=1.6 if stacked else 1.8), name=name)
+                xs, ys, pen=pg.mkPen(color, width=1.6 if stacked else 1.8,
+                                            style=QtCore.Qt.PenStyle.DashLine if name in self._virtual_defs else QtCore.Qt.PenStyle.SolidLine),
+                name=("ƒ " + name) if name in self._virtual_defs else name)
             self.curve_meta[name] = {
                 "color": color, "brush": pg.mkBrush(color), "lo": lo, "hi": hi,
                 "off": off, "base": base, "k": k,
