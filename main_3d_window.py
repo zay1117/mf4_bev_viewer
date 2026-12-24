@@ -1112,7 +1112,8 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         vb.setMouseEnabled(x=True, y=not stacked)
         ax = self.wave_plot.getAxis("left")
         if stacked:
-            ax.setWidth(400)
+            ax.setWidth(240)          # 先给个初值，随后按实际信号名长度自适应（_fit_left_axis）
+            self._left_w = 0
             ax.setStyle(tickFont=QtGui.QFont("Consolas", 10), tickTextOffset=6,
                          textFillLimits=[(0, 10.0)])   # 不要自动丢弃“挤”的刻度文字
         else:
@@ -1231,6 +1232,19 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         n = (v - meta["lo"]) / (meta["hi"] - meta["lo"]) if meta["hi"] > meta["lo"] else 0.5
         return meta["off"] + meta["base"] + meta["k"] * n
 
+    def _fit_left_axis(self, ax):
+        """分行模式左轴宽度按“最长信号名 + 数值预留”自适应，避免写死 400 导致左侧大片留白。"""
+        if not self.curves:
+            return
+        fm = QtGui.QFontMetrics(QtGui.QFont("Consolas", 10))
+        cw = fm.horizontalAdvance("0")
+        nmax = max(len(self._short_name(n)) for n in self.curves)
+        w = int(cw * (nmax + 2 + 12) + 6 + 16)         # 名字 + 2 空格 + 数值预留 12 字符 + 刻度偏移/边距
+        w = max(150, min(w, 560))
+        if w != getattr(self, "_left_w", 0):
+            ax.setWidth(w)
+            self._left_w = w
+
     def _update_stacked_cursor(self):
         """分行模式：左轴每行显示 信号名 + 游标处真实值；圆点标在各自曲线上。"""
         ax = self.wave_plot.getAxis("left")
@@ -1257,6 +1271,7 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
             ticks.append((mid, f"{self._short_name(name)}  {vs}"))
             dots.append({"name": name, "x": t, "y": ys[-1], "color": meta["color"], "val": vs})
         self.cursor_dots.setData(x=xs, y=ys, brush=brushes)
+        self._fit_left_axis(ax)
         ax.setTicks([ticks])
         self._dot_data = dots
         self._layout_dot_labels()
