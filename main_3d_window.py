@@ -114,6 +114,8 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         self.chk_labels.toggled.connect(self._on_labels_toggled)
         # 切换障碍物数据源 / 图层 / 速度箭头后，立即重画当前帧
         self.scene_3d.viewOptionsChanged.connect(lambda: self.seek_frame(self.current_frame))
+        self._video_win = None
+        self.scene_3d.videoRequested.connect(self._open_video_window)
 
         right_split = self.right_split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
         main_split.addWidget(right_split)
@@ -625,6 +627,7 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
             first_idx = int(np.argmax(data.active_mask))
         self.current_frame = first_idx
         self.seek_frame(first_idx)
+        self._sync_video_context()          # 视频窗口开着时：换数据文件后自动恢复对应的视频 + offset
 
     def _jump_to_first_obj_frame(self):
         if not self.data or self.data.total_frames == 0:
@@ -1436,6 +1439,46 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
                 it = self.lane_table.item(r, c_idx + 1)
                 if it.text() != text:
                     it.setText(text)
+
+    # ================= 视频同步窗口（独立窗口，video_3d.py） =================
+    def _open_video_window(self):
+        if not self.data:
+            self._flash("先打开 MF4 / ASC，再打开视频")
+            return
+        if self._video_win is None:
+            try:
+                import video_3d
+            except Exception as e:
+                QtWidgets.QMessageBox.warning(self, "视频窗口", f"无法加载 video_3d.py: {e}")
+                return
+            self._video_win = video_3d.VideoSyncWindow(self)
+            self._video_win.seekDataTime.connect(self._seek_data_time)
+            self.frameChanged.connect(lambda idx, t: self._video_win.on_data_time(t)
+                                      if self._video_win is not None else None)
+        self._sync_video_context()
+        first = self._video_win._cap is None          # 还没有视频：直接弹出选择框，选完就自动对齐跟随
+        self._video_win.show()
+        self._video_win.raise_()
+        self._video_win.activateWindow()
+        if first:
+            QtCore.QTimer.singleShot(0, self._video_win.choose_video)
+
+    def _sync_video_context(self):
+        """（换）数据文件后，把路径和起始时间交给视频窗口，它会自动恢复上次的视频 + offset"""
+        if self._video_win is None or not self.data or not self.data.total_frames:
+            return
+        self._video_win.set_context(self.data.mf4_path, float(self.data.timestamps[0]))
+        self._video_win.on_data_time(float(self.data.timestamps[min(self.current_frame, self.data.total_frames - 1)]))
+
+    def _seek_data_time(self, t: float):
+        """视频窗口逐帧时，数据跳到最接近的帧"""
+        if not self.data or not self.data.total_frames:
+            return
+        ts = self.data.timestamps
+        i = int(np.clip(np.searchsorted(ts, t), 0, len(ts) - 1))
+        if i > 0 and abs(ts[i - 1] - t) <= abs(ts[i] - t):
+            i -= 1
+        self.seek_frame(i)
 
     def seek_frame(self, idx: int):
         if not self.data or self.data.total_frames == 0:

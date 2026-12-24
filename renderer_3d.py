@@ -68,6 +68,7 @@ def poly_points(row, item_spec):
 
 class Scene3DWidget(QtWidgets.QWidget):
     MAX_LABELS = 16  # 3D 文字最耗性能，只给最近的 N 个目标画标签
+    videoRequested = Signal()       # 点“视频”按钮：请主窗口打开 / 唤起视频同步窗口
     viewOptionsChanged = Signal()   # 切换数据源 / 图层 / 速度箭头后，请主窗口重画当前帧
 
     def __init__(self, parent=None):
@@ -100,6 +101,11 @@ class Scene3DWidget(QtWidgets.QWidget):
         self.btn_layers.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
         self.btn_layers.setMenu(self._build_layer_menu())
         bar.addWidget(self.btn_layers)
+
+        self.btn_video = QtWidgets.QPushButton("🎞 视频")
+        self.btn_video.setToolTip("打开独立的视频窗口，把录制的 .avi 和当前数据按时间对齐，逐帧对照")
+        self.btn_video.clicked.connect(self.videoRequested.emit)
+        bar.addWidget(self.btn_video)
 
         for text, fn in (("3D 追尾视角", self.set_chase_view),
                          ("2D 俯视视角", self.set_top_view),
