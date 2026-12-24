@@ -279,6 +279,7 @@ class VideoSyncWindow(QtWidgets.QWidget):
         否则等用户自己点 Open video 选择。"""
         self._data_key = str(data_path)
         self._data_t0 = float(data_t0)
+        self._state = _load_state()                 # 其他地方（如“导出片段”）可能刚登记过新记录
         rec = self._state.get(self._data_key)
         self._cands = find_videos_for(data_path)
         self._fill_cands()
@@ -288,6 +289,12 @@ class VideoSyncWindow(QtWidgets.QWidget):
             self._set_offset(0.0, save=False)
             if self._cap is not None and self._follow:
                 self._show_video_time(self._data_t - self._offset)
+
+    def export_info(self):
+        """给“导出片段”用：当前打开的视频（没有则 None）"""
+        if self._cap is None or self._path is None:
+            return None
+        return {"path": str(self._path), "fps": self._fps, "offset": self._offset}
 
     def _fill_cands(self):
         self.cmb_video.blockSignals(True)
@@ -484,6 +491,7 @@ class VideoSyncWindow(QtWidgets.QWidget):
 
     def _save_record(self):
         if self._data_key and self._path is not None:
+            self._state = _load_state()
             self._state[self._data_key] = {"video": str(self._path), "offset": self._offset}
             _save_state(self._state)
 

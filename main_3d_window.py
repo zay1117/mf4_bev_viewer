@@ -88,6 +88,13 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         self.btn_jump_obj.clicked.connect(self._jump_to_first_obj_frame)
         top.addWidget(self.btn_jump_obj)
 
+        self.btn_export = QtWidgets.QPushButton("✂ Export segment…")
+        self.btn_export.setToolTip("截取一段时间的数据导出成新文件（MF4 / ASC，可同时导出对应的视频片段），用来分段分析")
+        self.btn_export.setFixedWidth(130)
+        self.btn_export.setEnabled(False)
+        self.btn_export.clicked.connect(self._open_export_dialog)
+        top.addWidget(self.btn_export)
+
         self.chk_labels = QtWidgets.QCheckBox("3D labels")
         self.chk_labels.setChecked(True)
         top.addWidget(self.chk_labels)
@@ -672,6 +679,7 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
         self.btn_hide_plots.setEnabled(bool(self.curves))
         self.btn_defaults.setEnabled(has_data)
         self.btn_calc.setEnabled(has_data)
+        self.btn_export.setEnabled(has_data)
         sel = self._selected_watch_rows()
         self.btn_edit_calc.setEnabled(len(sel) == 1 and self.watch_names[sel[0]] in self._virtual_defs)
 
@@ -1439,6 +1447,38 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
                 it = self.lane_table.item(r, c_idx + 1)
                 if it.text() != text:
                     it.setText(text)
+
+    # ================= 导出片段（export_3d.py） =================
+    def _open_export_dialog(self):
+        if not self.data or not self.data.total_frames:
+            return
+        try:
+            import export_3d
+        except Exception as e:
+            QtWidgets.QMessageBox.warning(self, "导出", f"无法加载 export_3d.py: {e}")
+            return
+        ts = self.data.timestamps
+        info = dict(src=str(self.data.mf4_path), t_min=float(ts[0]), t_max=float(ts[-1]),
+                    t_cur=float(ts[min(self.current_frame, len(ts) - 1)]), dt=float(self.data.dt),
+                    video=self._video_win.export_info() if self._video_win is not None else None)
+        dlg = export_3d.ExportDialog(self, info)
+        dlg.exported.connect(self._on_exported)
+        dlg.exec()
+
+    def _on_exported(self, res: dict):
+        """导出带了视频片段：把它登记成新数据文件对应的视频（offset 已算好），用新文件打开视频窗口就是对齐的"""
+        if "video_path" not in res:
+            return
+        try:
+            import video_3d
+            st = video_3d._load_state()
+            st[str(res["data_path"])] = {"video": res["video_path"], "offset": float(res["video_offset"])}
+            video_3d._save_state(st)
+        except Exception:
+            pass
+
+    def _load_exported(self, path: Path):
+        self.load_mf4(Path(path))
 
     # ================= 视频同步窗口（独立窗口，video_3d.py） =================
     def _open_video_window(self):
