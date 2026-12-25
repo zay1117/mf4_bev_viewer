@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+import cv2
 
 import numpy as np
 from qt_compat import QtWidgets, QtCore, QtGui, Signal
@@ -173,6 +174,29 @@ class ExportWorker(QtCore.QThread):
         # 新视频第 0 帧 = 原视频第 f0 帧，对应原数据时刻 f0/fps + offset（可能略早于 t0，不超过 1 帧）
         # 登记给新数据文件的 offset 要用这个精确值，保证帧对帧不偏
         j["t0_video_exact"] = f0 / fps + v["offset"]
+        return clip
+
+    def _export_video(self, j):
+        v = j["video"]
+        ft = v["ft"]
+        f0 = int(np.searchsorted(ft, j["t0"]))
+        f1 = int(np.searchsorted(ft, j["t1"], side="right")) - 1
+        if f1 <= f0:
+            return None
+        cap = cv2.VideoCapture(str(v["path"]))
+        size = (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+        clip = Path(j["dst"]).with_name(Path(j["dst"]).stem + "_" + Path(v["path"]).stem + ".avi")
+        fps = (f1 - f0) / (ft[f1] - ft[f0])
+        wr = cv2.VideoWriter(str(clip), cv2.VideoWriter_fourcc(*"MJPG"), fps, size)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, f0)
+        for k in range(f1 - f0 + 1):
+            ok, frame = cap.read()
+            if not ok or self._cancel:
+                break
+            wr.write(frame)
+        wr.release()
+        cap.release()
+        j["t0_video_exact"] = float(ft[f0])
         return clip
 
 

@@ -1561,6 +1561,27 @@ class Scene3DAnalyzerWidget(QtWidgets.QWidget):
             self.lbl_status.setText(f"3D render error: {e!r}")
         self.frameChanged.emit(idx, t)
 
+    # ===== 绝对时间 + 视频对齐 =====
+    _seek_orig = seek_frame
+
+    def seek_frame(self, idx: int):
+        self._seek_orig(idx)
+        if not self.data or self.data.total_frames == 0:
+            return
+        i = self.current_frame
+        t = float(self.data.timestamps[i])
+        ab = self.data.abs_str(t)
+        self.lbl_time.setFixedWidth(430)
+        self.lbl_time.setText(f"{ab} | t = {t:.3f}s | {i} / {self.data.total_frames - 1}")
+        self.cursor_line.label.setFormat(f"t={t:.3f}s\n{ab}")
+
+    _sync_orig = _sync_video_context
+
+    def _sync_video_context(self):
+        if self._video_win is not None and self.data:
+            self._video_win.set_data(self.data)
+        self._sync_orig()
+
 
 _LAST_FILE = Path(__file__).with_name(".last_mf4.txt")
 

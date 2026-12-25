@@ -538,7 +538,17 @@ class MF4SceneData:
 
         t_min = min(float(ts[0]) for ts, _ in loaded)
         t_max = max(float(ts[-1]) for ts, _ in loaded)
-        grid = np.arange(t_min, t_max, self.dt, dtype=np.float64)
+        
+        # grid = np.arange(t_min, t_max, self.dt, dtype=np.float64)
+        if not self.is_asc:                      # 时间轴覆盖整段视频
+            for gi, g in enumerate(self.mdf.groups):
+                if any(ch.channel_type == 4 for ch in g.channels):
+                    vt = self.mdf.get_master(gi)
+                    if len(vt):
+                        t_min, t_max = min(t_min, float(vt[0])), max(t_max, float(vt[-1]))
+                    break
+        grid = np.arange(t_min, t_max + self.dt, self.dt, dtype=np.float64)
+
         self.timestamps = grid if len(grid) else np.array([t_min], dtype=np.float64)
         n_frames = len(self.timestamps)
 
@@ -801,7 +811,34 @@ class MF4SceneData:
             self.mdf.close()
         except Exception:
             pass
+    # ===== 绝对时间 + 视频帧时间 =====
+    _init_orig = __init__
 
+    def __init__(self, *args, **kwargs):
+        self._init_orig(*args, **kwargs)
+        from datetime import datetime
+        self.start_time, self.video_t = None, None
+        if not self.is_asc:
+            try:
+                st = self.mdf.header.start_time
+                self.start_time = (st.astimezone() if st.tzinfo else st).replace(tzinfo=None)
+                for gi, g in enumerate(self.mdf.groups):
+                    if any(ch.channel_type == 4 for ch in g.channels):   # 视频同步通道
+                        self.video_t = np.asarray(self.mdf.get_master(gi), float)
+                        break
+            except Exception as e:
+                print("读取时间信息失败:", e)
+        if self.start_time is None:                                     # ASC：用文件名时间
+            m = re.search(r"\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d", self.mf4_path.name)
+            if m:
+                self.start_time = datetime.strptime(m.group(), "%Y-%m-%d_%H-%M-%S")
+
+    def abs_str(self, t):
+        from datetime import timedelta
+        if self.start_time is None:
+            return ""
+        return (self.start_time + timedelta(seconds=float(t))).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    
 
 class MF4LoaderWorker(QtCore.QThread):
     loaded = Signal(object)

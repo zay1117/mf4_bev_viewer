@@ -504,3 +504,73 @@ class VideoSyncWindow(QtWidgets.QWidget):
             self.step(mult)
         else:
             super().keyPressEvent(e)
+    
+    # ===== 按 MF4 逐帧时间对齐 =====
+    def set_data(self, data):
+        # 导出的片段（文件名带 _cut_）用导出时记录的 offset
+        self._vt = None if "_cut_" in data.mf4_path.name else data.video_t
+        self._abs = data.abs_str
+
+    def _t_of(self, idx):
+        vt = getattr(self, "_vt", None)
+        if vt is not None and len(vt) == self._n:
+            return float(vt[idx]) + self._offset
+        return idx / self._fps + self._offset
+
+    def _show_video_time(self, x):          # x = 数据时刻 - offset
+        vt = getattr(self, "_vt", None)
+        if vt is not None and len(vt) == self._n:
+            i = min(int(np.searchsorted(vt, x)), self._n - 1)
+            if i > 0 and x - vt[i - 1] <= vt[i] - x:
+                i -= 1
+            outside = bool(x < vt[0] - 0.05 or x > vt[-1] + 0.05)
+        else:
+            raw = int(round(x * self._fps))
+            i = min(max(raw, 0), max(self._n - 1, 0))
+            outside = raw != i
+        self._request(i, outside=outside)
+
+    def _emit_frame(self, idx):
+        self._busy_echo = True
+        try:
+            self.seekDataTime.emit(self._t_of(idx))
+        finally:
+            self._busy_echo = False
+
+    def _on_slider_moved(self, idx):
+        if self.box_adv.isChecked():
+            self.chk_follow.setChecked(False)
+            self._request(int(idx))
+        else:
+            self._request(int(idx))
+            self._emit_frame(int(idx))
+
+    def step(self, d):
+        if self._cap is None:
+            return
+        n = {"-1s": -int(round(self._fps)), "+1s": int(round(self._fps))}.get(d, d)
+        idx = min(max(self._cur + n, 0), self._n - 1)
+        self._request(idx)
+        if self._follow:
+            self._emit_frame(idx)
+
+    def sync_here(self):
+        if self._cap is None:
+            return
+        self._set_offset(self._data_t - (self._t_of(self._cur) - self._offset))
+        self.chk_follow.setChecked(True)
+        self._show_video_time(self._data_t - self._offset)
+
+    def _refresh_info(self):
+        ab = getattr(self, "_abs", lambda t: "")(self._data_t)
+        text = f"{ab} │ 数据 t = {self._data_t:.3f} s"
+        if self._cap is not None:
+            text += (f"\n视频帧 {self._cur}/{self._n - 1} │ 帧时刻 {self._t_of(self._cur):.3f} s │ "
+                     f"offset {self._offset:+.3f} s │ 跟随: {'开' if self._follow else '关'}")
+        self.lbl_info.setText(text)
+
+    def export_info(self):
+        if self._cap is None or self._path is None:
+            return None
+        return {"path": str(self._path), "fps": self._fps, "offset": self._offset,
+                "ft": np.array([self._t_of(i) for i in range(self._n)])}
